@@ -1165,9 +1165,14 @@ class Uploads(Transfers):
 
         try:
             # Open File
-            file_handle = open(encode_path(real_path), "rb")  # pylint: disable=consider-using-with
+            if real_path and real_path.startswith("gdrive://"):
+                from pynicotine.gdrive import GoogleDriveStream
+                file_id = real_path[len("gdrive://"):].split("?")[0]
+                file_handle = GoogleDriveStream(file_id=file_id, file_size=upload.size)
+            else:
+                file_handle = open(encode_path(real_path), "rb")  # pylint: disable=consider-using-with
 
-        except OSError as error:
+        except (OSError, RuntimeError) as error:
             log.add(_("Upload I/O error: %s"), error)
             self._abort_transfer(upload, status=TransferStatus.LOCAL_FILE_ERROR)
             self._check_upload_queue()

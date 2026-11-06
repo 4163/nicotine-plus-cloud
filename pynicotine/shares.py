@@ -5,10 +5,12 @@
 # SPDX-FileCopyrightText: 2009 daelstorm <daelstorm@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import functools
 import gc
 import mmap
 import os
 import re
+import sqlite3
 import stat
 import sys
 import time
@@ -528,7 +530,10 @@ class Scanner:
                 # No duplicate folder paths
                 continue
 
-            self.scan_shared_folder(folder_path, old_mtimes, old_files)
+            if folder_path.startswith("gdrive://"):
+                self.scan_gdrive_folder(folder_path, virtual_name)
+            else:
+                self.scan_shared_folder(folder_path, old_mtimes, old_files)
 
             self.processed_share_names.add(virtual_name)
             self.processed_share_paths.add(folder_path)
@@ -563,6 +568,67 @@ class Scanner:
             return entry_stat.st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN
 
         return False
+
+    def scan_gdrive_folder(self, shared_folder_path, virtual_share_name):
+        """Build shares from local SQLite Google Drive metadata database."""
+        from pathlib import Path
+        candidates = [
+            Path(config.data_folder_path) / "gdrive_metadata.db",
+            Path("gdrive_metadata.db"),
+            Path(__file__).resolve().parent.parent / "gdrive_metadata.db",
+        ]
+        db_path = None
+        for c in candidates:
+            if c.exists():
+                db_path = c
+                break
+        if not db_path:
+            return
+
+        with sqlite3.connect(str(db_path)) as conn:
+            rows = conn.execute("""
+                SELECT file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime
+                FROM files
+                ORDER BY virtual_path
+            """).fetchall()
+
+        folders = defaultdict(list)
+        for row in rows:
+            virtual_path = row[1]
+            if "\\" in virtual_path:
+                folder_part = virtual_path.rsplit("\\", 1)[0]
+            else:
+                folder_part = virtual_share_name
+            folders[folder_part].append(row)
+
+        for folder_virtual_path, items in folders.items():
+            self.writer.send(self.current_folder_count)
+            file_list = []
+            folder_words = folder_virtual_path.lower().translate(TRANSLATE_PUNCTUATION).split()
+
+            for item in items:
+                file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime = item
+                quality = (bitrate, vbr, samplerate, bitdepth) if bitrate is not None else None
+                file_data = [virtual_path, size, quality, duration]
+                real_path = f"gdrive://{file_id}"
+
+                basename_file_data = file_data[:]
+                basename_file_data[0] = name
+                file_list.append(basename_file_data)
+
+                file_index = self.current_file_index
+                name_lower = name.lower()
+
+                for k in set(folder_words + name_lower.translate(TRANSLATE_PUNCTUATION).split()):
+                    self.word_index[k].append(file_index)
+
+                self.files[real_path] = file_data
+                self.mtimes[real_path] = mtime or 0.0
+                self.lowercase_paths[folder_virtual_path.lower()][name_lower] = file_index
+                self.current_file_index += 1
+
+            self.streams[folder_virtual_path] = self.get_folder_stream(file_list)
+            self.current_folder_count += 1
 
     def scan_shared_folder(self, shared_folder_path, old_mtimes, old_files):
         """Scan a shared folder for all subfolders, files and their metadata."""
@@ -853,6 +919,31 @@ class Shares:
 
         return index
 
+    @staticmethod
+    @functools.lru_cache(maxsize=16384)
+    def get_gdrive_file_id(virtual_path):
+        from pathlib import Path
+        candidates = [
+            Path(config.data_folder_path) / "gdrive_metadata.db",
+            Path("gdrive_metadata.db"),
+            Path(__file__).resolve().parent.parent / "gdrive_metadata.db",
+        ]
+        db_path = None
+        for c in candidates:
+            if c.exists():
+                db_path = c
+                break
+        if not db_path:
+            return None
+        try:
+            with sqlite3.connect(str(db_path)) as conn:
+                row = conn.execute("SELECT file_id FROM files WHERE virtual_path = ?", (virtual_path,)).fetchone()
+                if row:
+                    return row[0]
+        except Exception:
+            pass
+        return None
+
     def virtual2real(self, virtual_path, revert_backslash=False, is_lowercase_path=False):
 
         if is_lowercase_path:
@@ -866,6 +957,13 @@ class Shares:
 
         for shares in share_groups:
             for virtual_name, folder_path, *_unused in shares:
+                if folder_path.startswith("gdrive://"):
+                    if virtual_path == virtual_name or virtual_path.startswith(virtual_name + "\\"):
+                        file_id = self.get_gdrive_file_id(virtual_path)
+                        if file_id:
+                            return f"gdrive://{file_id}"
+                        return "__INVALID_SHARE__" + virtual_path
+
                 if virtual_path == virtual_name:
                     return folder_path
 

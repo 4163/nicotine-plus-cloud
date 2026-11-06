@@ -26,7 +26,13 @@ pynicotine/tests/**/*.wav
 
 # Ignore venv files
 venv/*
+.env
+.env.*
 .env/
+credentials.json
+service_account.json
+*service_account*.json
+gdrive_metadata.db*
 
 # Ignore packaging directories and files
 *.json~
