@@ -576,8 +576,15 @@ class Scanner:
         if not db_path:
             return
 
-        if self.rescan and not self.init:
-            folder_id = shared_folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+        folder_id = shared_folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+        if self.rebuild:
+            try:
+                from pynicotine.gdrive import GoogleDriveIndexer
+                indexer = GoogleDriveIndexer(db_path)
+                indexer.index_folder(folder_id, virtual_share_name)
+            except Exception:
+                pass
+        elif self.rescan:
             try:
                 from pynicotine.gdrive import GoogleDriveIndexer
                 indexer = GoogleDriveIndexer(db_path)
