@@ -31,6 +31,26 @@ except ImportError:
     ServiceAccountCredentials = None
 
 
+def get_gdrive_db_path() -> Path | None:
+    """Finds existing Google Drive metadata database path."""
+    try:
+        from pynicotine.config import config
+        cfg_db = Path(config.data_folder_path) / "gdrive_metadata.db"
+        if cfg_db.exists():
+            return cfg_db
+    except Exception:
+        pass
+
+    for candidate in (
+        Path("gdrive_metadata.db"),
+        Path(__file__).resolve().parent.parent / "gdrive_metadata.db",
+    ):
+        if candidate.exists():
+            return candidate
+
+    return None
+
+
 class GoogleDriveAuth:
     """Manages Google Drive authentication and token refresh."""
 
@@ -75,6 +95,16 @@ class GoogleDriveAuth:
                     key_path = data_key
             except Exception:
                 pass
+
+        if key_path is None and not self.access_token:
+            # 4. Local repository credentials
+            for candidate in (
+                Path("service_account.json"),
+                Path(__file__).resolve().parent.parent / "service_account.json",
+            ):
+                if candidate.exists():
+                    key_path = candidate
+                    break
 
         self.key_path = Path(key_path).resolve() if key_path else None
 
@@ -140,6 +170,23 @@ class GoogleDriveAuth:
             return None
 
 
+_default_auth: GoogleDriveAuth | None = None
+_default_auth_lock = threading.Lock()
+
+
+def get_default_auth(key_path: str | Path | None = None) -> GoogleDriveAuth:
+    """Returns a shared GoogleDriveAuth instance, reusing cached tokens."""
+    global _default_auth
+    with _default_auth_lock:
+        if _default_auth is None:
+            _default_auth = GoogleDriveAuth(key_path)
+        elif key_path is not None:
+            resolved = Path(key_path).resolve()
+            if _default_auth.key_path != resolved:
+                _default_auth = GoogleDriveAuth(resolved)
+        return _default_auth
+
+
 class GoogleDriveStream:
     """Seekable, buffered binary stream for Google Drive files.
 
@@ -161,9 +208,11 @@ class GoogleDriveStream:
     ) -> None:
         self.file_id = file_id
         self.file_size = file_size
-        self.auth = auth or GoogleDriveAuth(key_path)
+        self.auth = auth or get_default_auth(key_path)
+        self.name = f"gdrive://{file_id}"
         self.position = 0
         self.closed = False
+        self._error: Exception | None = None
 
         # Internal prefetch buffer
         self._queue: collections.deque[bytes] = collections.deque()
@@ -202,7 +251,7 @@ class GoogleDriveStream:
             self._worker_stop.set()
             with self._queue_lock:
                 self._queue_cond.notify_all()
-            self._worker_thread.join(timeout=2.0)
+            self._worker_thread.join(timeout=0.1)
         self._worker_thread = None
 
     def _worker_loop(self, start_offset: int) -> None:
@@ -224,7 +273,7 @@ class GoogleDriveStream:
         )
 
         try:
-            with urllib.request.urlopen(req) as resp:
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
                 while not self._worker_stop.is_set():
                     # Backpressure: pause reading from HTTP if buffer exceeds limit
                     with self._queue_lock:
@@ -244,8 +293,11 @@ class GoogleDriveStream:
                         self._queue_cond.notify()
 
         except Exception as err:
-            # Transfer ended or stream interrupted
-            pass
+            if not self._worker_stop.is_set():
+                self._error = err
+        finally:
+            with self._queue_lock:
+                self._queue_cond.notify_all()
 
     def read(self, size: int = -1) -> bytes:
         """Reads up to size bytes from the seekable stream."""
@@ -291,7 +343,8 @@ class GoogleDriveStream:
                     self._queue_cond.notify_all()
 
             if not chunk_to_take:
-                # No more data available from worker
+                if self._error and self.position < self.file_size:
+                    raise OSError(f"Google Drive stream error: {self._error}") from self._error
                 break
 
             result.extend(chunk_to_take)
@@ -321,6 +374,7 @@ class GoogleDriveStream:
 
         # Re-position stream
         self.position = target
+        self._error = None
         self._start_prefetch_worker(target)
         return self.position
 

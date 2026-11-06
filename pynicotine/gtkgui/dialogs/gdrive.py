@@ -20,8 +20,7 @@ from gi.repository import Pango
 
 from pynicotine.config import config
 from pynicotine.core import core
-from pynicotine.gdrive import GoogleDriveAuth
-from pynicotine.gdrive import GoogleDriveIndexer
+from pynicotine.gdrive import GoogleDriveAuth, GoogleDriveIndexer, get_default_auth, get_gdrive_db_path
 from pynicotine.gtkgui.widgets import clipboard
 from pynicotine.gtkgui.widgets.combobox import ComboBox
 from pynicotine.gtkgui.widgets.dialogs import Dialog
@@ -39,7 +38,7 @@ class GoogleDriveShareDialog(Dialog):
     def __init__(self, application, shares_page=None) -> None:
         self.application = application
         self.shares_page = shares_page
-        self.auth = GoogleDriveAuth()
+        self.auth = get_default_auth()
 
         self.selected_folder_id = ""
         self.selected_folder_name = ""
@@ -280,7 +279,7 @@ class GoogleDriveShareDialog(Dialog):
         file_path = selected_paths[0]
         config.sections["transfers"]["gdrive_key_path"] = file_path
         config.write_configuration()
-        self.auth = GoogleDriveAuth(key_path=file_path)
+        self.auth = get_default_auth(key_path=file_path)
         self._update_auth_ui()
         self.refresh_shared_folders()
 
@@ -434,7 +433,7 @@ class GoogleDriveShareDialog(Dialog):
             # Spawn background indexer
             def run_indexer():
                 try:
-                    db_path = os.path.join(config.data_folder_path, "gdrive_metadata.db")
+                    db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
                     indexer = GoogleDriveIndexer(db_path, auth=self.auth)
 
                     last_reported = [0]

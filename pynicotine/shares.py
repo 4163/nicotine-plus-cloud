@@ -571,26 +571,27 @@ class Scanner:
 
     def scan_gdrive_folder(self, shared_folder_path, virtual_share_name):
         """Build shares from local SQLite Google Drive metadata database."""
-        from pathlib import Path
-        candidates = [
-            Path(config.data_folder_path) / "gdrive_metadata.db",
-            Path("gdrive_metadata.db"),
-            Path(__file__).resolve().parent.parent / "gdrive_metadata.db",
-        ]
-        db_path = None
-        for c in candidates:
-            if c.exists():
-                db_path = c
-                break
+        from pynicotine.gdrive import get_gdrive_db_path
+        db_path = get_gdrive_db_path()
         if not db_path:
             return
+
+        if self.rescan and not self.init:
+            folder_id = shared_folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+            try:
+                from pynicotine.gdrive import GoogleDriveIndexer
+                indexer = GoogleDriveIndexer(db_path)
+                indexer.sync_recent_changes(folder_id, virtual_share_name)
+            except Exception:
+                pass
 
         with sqlite3.connect(str(db_path)) as conn:
             rows = conn.execute("""
                 SELECT file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime
                 FROM files
+                WHERE virtual_path = ? OR virtual_path LIKE ? || '\\%'
                 ORDER BY virtual_path
-            """).fetchall()
+            """, (virtual_share_name, virtual_share_name)).fetchall()
 
         folders = defaultdict(list)
         for row in rows:
@@ -922,22 +923,16 @@ class Shares:
     @staticmethod
     @functools.lru_cache(maxsize=16384)
     def get_gdrive_file_id(virtual_path):
-        from pathlib import Path
-        candidates = [
-            Path(config.data_folder_path) / "gdrive_metadata.db",
-            Path("gdrive_metadata.db"),
-            Path(__file__).resolve().parent.parent / "gdrive_metadata.db",
-        ]
-        db_path = None
-        for c in candidates:
-            if c.exists():
-                db_path = c
-                break
+        from pynicotine.gdrive import get_gdrive_db_path
+        db_path = get_gdrive_db_path()
         if not db_path:
             return None
         try:
             with sqlite3.connect(str(db_path)) as conn:
-                row = conn.execute("SELECT file_id FROM files WHERE virtual_path = ?", (virtual_path,)).fetchone()
+                row = conn.execute(
+                    "SELECT file_id FROM files WHERE virtual_path = ? COLLATE NOCASE",
+                    (virtual_path,)
+                ).fetchone()
                 if row:
                     return row[0]
         except Exception:
@@ -958,7 +953,7 @@ class Shares:
         for shares in share_groups:
             for virtual_name, folder_path, *_unused in shares:
                 if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
-                    if virtual_path == virtual_name or virtual_path.startswith(virtual_name + "\\"):
+                    if virtual_path.startswith(virtual_name + "\\"):
                         file_id = self.get_gdrive_file_id(virtual_path)
                         if file_id:
                             return f"gdrive://{file_id}"
@@ -1249,22 +1244,25 @@ class Shares:
 
     # Scanning #
 
-    def sync_gdrive_shares(self):
-        """Checks for newly uploaded files in Google Drive shares."""
+    def _sync_gdrive_shares_worker(self):
+        from pynicotine.gdrive import GoogleDriveIndexer, get_gdrive_db_path
+        db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
         share_groups = self.get_shared_folders()
         for shares in share_groups:
             for virtual_name, folder_path, *_unused in shares:
                 if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
                     folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
-                    db_path = os.path.join(config.data_folder_path, "gdrive_metadata.db")
                     try:
-                        from pynicotine.gdrive import GoogleDriveIndexer
                         indexer = GoogleDriveIndexer(db_path)
                         new_files = indexer.sync_recent_changes(folder_id, virtual_name)
                         if new_files > 0:
                             log.add(_("Google Drive: Synced %s new files for '%s'"), (new_files, virtual_name))
                     except Exception as err:
                         log.add(_("Failed to sync Google Drive changes: %s"), (str(err),))
+
+    def sync_gdrive_shares(self):
+        """Checks for newly uploaded files in Google Drive shares asynchronously."""
+        Thread(target=self._sync_gdrive_shares_worker, daemon=True, name="GDriveSync").start()
 
     def rebuild_shares(self, use_thread=True):
         return self.rescan_shares(rebuild=True, use_thread=use_thread)
@@ -1285,10 +1283,6 @@ class Shares:
 
                 if not init:
                     return None
-
-        # Check for Google Drive updates on scheduled or manual rescans
-        if rescan and not init:
-            self.sync_gdrive_shares()
 
         # Hand over database control to the scanner process
         share_groups = self.get_shared_folders()
