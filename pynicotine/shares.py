@@ -1152,7 +1152,8 @@ class Shares:
     def add_share(self, folder_path, permission_level=PermissionLevel.PUBLIC, virtual_name=None,
                   share_groups=None, validate_path=True):
 
-        if validate_path and not os.access(encode_path(folder_path), os.R_OK):
+        is_gdrive = folder_path.startswith("gdrive://")
+        if validate_path and not is_gdrive and not os.access(encode_path(folder_path), os.R_OK):
             return None
 
         if share_groups is None:
@@ -1162,8 +1163,9 @@ class Shares:
         core.shares.remove_share(folder_path, share_groups=share_groups)
 
         public_shares, buddy_shares, trusted_shares = share_groups
+        default_virtual_name = "Google Drive" if is_gdrive else folder_path.rstrip(os.sep).rpartition(os.sep)[-1]
         virtual_name = core.shares.get_normalized_virtual_name(
-            virtual_name or folder_path.rstrip(os.sep).rpartition(os.sep)[-1],
+            virtual_name or default_virtual_name,
             shared_folders=(public_shares + buddy_shares + trusted_shares)
         )
         permission_level_shares = {
@@ -1173,7 +1175,8 @@ class Shares:
         }
         shares = permission_level_shares.get(permission_level)
 
-        shares.append((virtual_name, os.path.normpath(folder_path)))
+        normalized_folder_path = folder_path if is_gdrive else os.path.normpath(folder_path)
+        shares.append((virtual_name, normalized_folder_path))
         return virtual_name
 
     def remove_share(self, virtual_name_or_folder_path, share_groups=None):
