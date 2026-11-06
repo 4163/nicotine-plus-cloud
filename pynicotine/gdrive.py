@@ -209,7 +209,7 @@ class GoogleDriveStream:
         self.file_id = file_id
         self.file_size = file_size
         self.auth = auth or get_default_auth(key_path)
-        self.name = f"gdrive://{file_id}"
+        self.name = f"gdrive://{file_id}".encode("utf-8")
         self.position = 0
         self.closed = False
         self._error: Exception | None = None
@@ -235,28 +235,28 @@ class GoogleDriveStream:
             self._queue.clear()
             self._queue_bytes = 0
 
-        self._worker_stop.clear()
+        worker_stop = threading.Event()
+        self._worker_stop = worker_stop
         self._worker_offset = offset
         self._worker_thread = threading.Thread(
             target=self._worker_loop,
-            args=(offset,),
+            args=(offset, worker_stop),
             name=f"gdrive-stream-{self.file_id[:8]}",
             daemon=True,
         )
         self._worker_thread.start()
 
     def _stop_prefetch_worker(self) -> None:
-        """Stops the active background prefetch worker."""
+        """Stops the active background prefetch worker without blocking."""
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_stop.set()
             with self._queue_lock:
                 self._queue_cond.notify_all()
-            self._worker_thread.join(timeout=0.1)
         self._worker_thread = None
 
-    def _worker_loop(self, start_offset: int) -> None:
+    def _worker_loop(self, start_offset: int, stop_event: threading.Event) -> None:
         """Background loop streaming chunks over HTTP Range from Google Drive."""
-        if start_offset >= self.file_size or self._worker_stop.is_set():
+        if start_offset >= self.file_size or stop_event.is_set():
             return
 
         token = self.auth.get_access_token()
@@ -274,13 +274,13 @@ class GoogleDriveStream:
 
         try:
             with urllib.request.urlopen(req, timeout=15.0) as resp:
-                while not self._worker_stop.is_set():
+                while not stop_event.is_set():
                     # Backpressure: pause reading from HTTP if buffer exceeds limit
                     with self._queue_lock:
-                        while len(self._queue) >= self.MAX_BUFFER_CHUNKS and not self._worker_stop.is_set():
+                        while len(self._queue) >= self.MAX_BUFFER_CHUNKS and not stop_event.is_set():
                             self._queue_cond.wait(timeout=0.1)
 
-                    if self._worker_stop.is_set():
+                    if stop_event.is_set():
                         break
 
                     chunk = resp.read(self.CHUNK_SIZE)
@@ -288,12 +288,14 @@ class GoogleDriveStream:
                         break
 
                     with self._queue_lock:
+                        if stop_event.is_set():
+                            break
                         self._queue.append(chunk)
                         self._queue_bytes += len(chunk)
                         self._queue_cond.notify()
 
         except Exception as err:
-            if not self._worker_stop.is_set():
+            if not stop_event.is_set():
                 self._error = err
         finally:
             with self._queue_lock:
@@ -343,8 +345,15 @@ class GoogleDriveStream:
                     self._queue_cond.notify_all()
 
             if not chunk_to_take:
-                if self._error and self.position < self.file_size:
-                    raise OSError(f"Google Drive stream error: {self._error}") from self._error
+                if self.position < self.file_size:
+                    msg = (
+                        f"Google Drive stream ended prematurely: {self._error}"
+                        if self._error
+                        else "Google Drive stream ended prematurely"
+                    )
+                    if self._error:
+                        raise OSError(msg) from self._error
+                    raise OSError(msg)
                 break
 
             result.extend(chunk_to_take)
@@ -431,7 +440,13 @@ class GoogleDriveIndexer:
                 )
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_folder_id ON files(folder_id)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_virtual_path ON files(virtual_path)")
+            idx_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = ? AND name = ?",
+                ("index", "idx_virtual_path")
+            ).fetchone()
+            if idx_row and "COLLATE NOCASE" not in (idx_row[0] or "").upper():
+                conn.execute("DROP INDEX IF EXISTS idx_virtual_path")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_virtual_path ON files(virtual_path COLLATE NOCASE)")
 
     def _discover_folder_paths(
         self,
