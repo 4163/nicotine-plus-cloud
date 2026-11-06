@@ -65,7 +65,7 @@
             </child>
             <child>
               <object class="GtkButton" id="_add_gdrive_folder_button">
-                <property name="tooltip-text" translatable="yes">Add Google Drive Share…</property>
+                <property name="tooltip-text" translatable="yes">Google Drive Share…</property>
                 <property name="visible">True</property>
                 <signal name="clicked" handler="on_add_gdrive_folder"/>
                 <child>
@@ -74,14 +74,14 @@
                     <property name="visible">True</property>
                     <child>
                       <object class="GtkImage">
-                        <property name="icon-name">folder-download-symbolic</property>
+                        <property name="icon-name">folder-upload-symbolic</property>
                         <property name="visible">True</property>
                       </object>
                     </child>
                     <child>
                       <object class="GtkLabel">
                         <property name="ellipsize">end</property>
-                        <property name="label" translatable="yes">Add _Google Drive…</property>
+                        <property name="label" translatable="yes">_Google Drive…</property>
                         <property name="mnemonic-widget">_add_gdrive_folder_button</property>
                         <property name="use-underline">True</property>
                         <property name="visible">True</property>
