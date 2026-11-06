@@ -1,92 +1,102 @@
-<!--
-  SPDX-FileCopyrightText: 2013-2026 Nicotine+ Contributors
-  SPDX-License-Identifier: GPL-3.0-or-later
--->
+# Nicotine+ Cloud
 
-# Nicotine+
+Nicotine+ Cloud extends the Nicotine+ Soulseek client with native Google Drive storage integration. It shares files stored in Google Drive folders directly to the Soulseek peer-to-peer network using HTTP Range streaming, without downloading files to local storage or mounting virtual file systems.
 
-<img src="data/icons/icon.svg" alt="Nicotine+ Logo" align="right"
- width="128" height="128">
+## Nicotine+
 
-Nicotine+ is a graphical client for the [Soulseek](https://www.slsknet.org/news/)
-peer-to-peer network.
+Nicotine+ Cloud is built on [Nicotine+](NICOTINE+.md), the graphical Python and GTK client for the Soulseek network. All standard Soulseek protocols, search indexing, chat systems, and transfer queue rules are preserved from upstream.
 
-Share files, chat, and find people with similar interests. Nicotine+
-is user-friendly, fast, free, and open source. It provides features
-and refinements that focus on usability, while remaining fully
-compatible with other Soulseek clients.
+## How it works
 
-Nicotine+ is written in Python, and uses GTK for its graphical user
-interface.
+- **Local metadata cache.** Shared Google Drive folder trees and audio metadata are indexed into a local SQLite database (`gdrive_metadata.db`) operating in WAL mode. Lookups use a case-insensitive virtual path index (`COLLATE NOCASE`), keeping search and transfer lookup latency under 1 ms and reducing metadata API lookups during peer browsing.
+- **Seekable HTTP streaming.** When a peer requests a cloud file, Nicotine+ opens a `GoogleDriveStream` rather than reading from disk. The stream prefetches data over HTTP Range requests into a 4 MB RAM ring buffer. Non-sequential seeks restart the prefetch thread in the background without blocking the client network thread.
+- **Incremental synchronization.** Rescans inspect only items modified, created, or trashed since the last sync timestamp. Full folder rescans only run when explicitly requested via share rebuilds.
+- **Token caching.** A shared authentication instance reuses OAuth2 access tokens across all active upload streams and refreshes them only when expired.
 
-Check out the [screenshots](data/screenshots/SCREENSHOTS.md)
-and [source code](https://github.com/nicotine-plus/nicotine-plus).
+## Setup
 
+1. **Obtain credentials.** Create a Google Cloud service account key in JSON format with read-only Drive permissions (`https://www.googleapis.com/auth/drive.readonly`). Share your target Google Drive folders with the service account email.
+2. **Install credentials.** Save the key as `service_account.json` in the repository root or Nicotine+ data directory (`%APPDATA%\nicotine\`). Alternatively, select the key file directly using the **Browse…** button in the Google Drive Share dialog.
+3. **Add a share.** Navigate to `Preferences > Shares`, click the **Google Drive…** button, choose an accessible shared folder from the dropdown (or enter a folder ID), specify the virtual share name, and click **Add Share**.
 
-## Download
+## Building launchers
 
-The current stable version of Nicotine+ is 3.3.11, released on September 16, 2026.
-See the [release notes](NEWS.md).
+The repository includes a C# launcher (`tools/NicotineLauncher.cs`) that attaches to MSYS2 UCRT64 Python and routes standard console streams.
 
-Downloads are available for:
+To compile native executables:
 
- - [GNU/Linux, *BSD, Haiku and illumos](doc/DOWNLOADS.md#gnulinux-bsd-haiku-illumos)
- - [Windows](doc/DOWNLOADS.md#windows)
- - [macOS](doc/DOWNLOADS.md#macos)
+```cmd
+build_binary.bat
+```
 
+This outputs:
+- `Nicotine+.exe` (windowed GUI launcher)
+- `nicotine.exe` (console launcher)
 
-## Get Involved
+## Windows startup
 
-If you feel like contributing to Nicotine+, there are several ways to get
-involved:
+To run Nicotine+ Cloud automatically in the background at Windows startup:
 
- - [Issue Tracker](https://github.com/nicotine-plus/nicotine-plus/issues)
-     – Report a problem or suggest improvements
- - [Testing](doc/TESTING.md)
-     – Download the latest unstable build and help test Nicotine+
- - [Translations](doc/TRANSLATIONS.md)
-     – Translate Nicotine+ into another language with [Weblate](https://hosted.weblate.org/engage/nicotine-plus)
- - [Packaging](doc/PACKAGING.md)
-     – Package Nicotine+ for a distribution or operating system
- - [Development](doc/DEVELOPING.md)
-     – Implement bug fixes, enhancements or new features
- - [IRC Channel](https://web.libera.chat/?channel=#nicotine+)
-     – Chat in the #nicotine+ IRC channel on [Libera.Chat](https://libera.chat/)
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/setup_startup.ps1
+```
 
-Every participant must follow the rules in [CONTRIBUTING.md](CONTRIBUTING.md).
+To remove the startup shortcut:
 
+```powershell
+powershell -ExecutionPolicy Bypass -File tools/setup_startup.ps1 -Uninstall
+```
 
-## Where did the name Nicotine come from?
+## Upstream synchronization and maintenance
 
-> I was in a geeky mood and was browsing bash.org's QDB.  
-I stumbled across this quote:  
->> **\<etc>** so tempting to release a product called 'nicotine' and wait for
->> the patches.  
->> **\<etc>** then i would have a reason to only apply one patch a day.
->> otherwise, i'm going against medical advise.  
->
-> So I thought what the hell and bluntly stole etc's idea.
+Procedures for pulling changes from upstream Nicotine+, testing cloud features, and building project binaries.
 
-— <cite>Hyriand, former Nicotine maintainer, 2003</cite>
+### 1. Synchronizing upstream changes
 
+1. **Check remotes.** Confirm that `upstream` points to `https://github.com/nicotine-plus/nicotine-plus.git` and fetch upstream branches:
+   ```cmd
+   git fetch upstream
+   ```
+2. **Review incoming commits.** Identify what upstream modified and check for overlaps with customized cloud files:
+   ```cmd
+   git log --oneline HEAD..upstream/master
+   ```
+3. **Preserve modified hook points.** When merging or rebasing upstream commits, ensure the following integration points are preserved:
+   - `pynicotine/shares.py`: `Scanner.scan_gdrive_folder()`, `Shares.get_gdrive_file_id()`, `Shares.virtual2real()` routing for `gdrive://`, `Shares.add_share()`, `Shares.check_shares()`, and `Shares.sync_gdrive_shares()`.
+   - `pynicotine/uploads.py`: `Uploads._open_file()` handling of `gdrive://` URIs and `(OSError, RuntimeError)` exceptions.
+   - `pynicotine/config.py`: `gdrive_key_path` default configuration entry.
+   - `pynicotine/gtkgui/dialogs/preferences.py`: `on_add_gdrive_folder()` and browser link handling for `gdrive://` paths.
+   - `pynicotine/gtkgui/ui/settings/shares.ui`: `_add_gdrive_folder_button` toolbar button.
 
-## Legal and Privacy
+### 2. Testing and validation
 
-The Nicotine+ Team does not collect any data used or stored by the client.
-Different policies may apply for data sent to the default Soulseek server,
-which is not operated by the Nicotine+ Team.
+1. **Core test suite.** Run the upstream test suite using MSYS2 UCRT64 Python where GTK 4 and PyGObject are installed:
+   ```cmd
+   C:\tools\msys64\ucrt64\bin\python3.exe -m unittest discover pynicotine/tests
+   ```
+2. **Shares integration test.** Verify that virtual share resolution maps correctly to `gdrive://{file_id}` and reads remote file bytes:
+   ```cmd
+   python tools/test_shares_integration.py
+   ```
+3. **Streaming performance test.** Benchmark upload throughput and seek latency:
+   ```cmd
+   python tools/test_stream_perf.py
+   ```
 
-When connecting to the default Soulseek server, you agree to abide by the
-Soulseek [rules](https://www.slsknet.org/news/node/681) and
-[terms of service](https://www.slsknet.org/news/node/682).
+### 3. Compiling native binaries
 
-Soulseek is an unencrypted protocol not intended for secure communication.
+Whenever changes to launcher code, assets, or startup scripts occur, recompile the Windows binaries:
 
+```cmd
+.\build_binary.bat
+```
 
-## Authors
+This compiles `tools/NicotineLauncher.cs` into `Nicotine+.exe` (windowed) and `nicotine.exe` (console) using the system C# compiler (`csc.exe`). Verify that `.\nicotine.exe --version` reports the expected version.
 
-Nicotine+ is free and open source software, released under the terms of the
-[GNU General Public License v3.0 or later](https://www.gnu.org/licenses/gpl-3.0-standalone.html).
-Nicotine+ exists thanks to its [authors](AUTHORS.md).
+### 4. Integration invariants
 
-© 2001–2026 Nicotine+, Nicotine and PySoulSeek Contributors
+- **Stream name encoding.** `GoogleDriveStream.name` must always be `bytes` (`f"gdrive://{file_id}".encode("utf-8")`) so that transfer error handlers in `pynicotine/transfers.py` do not fail on `.decode()`.
+- **Non-blocking network thread.** Worker teardown and stream seeks must never execute blocking thread joins on `NetworkThread`. Use per-worker cancellation events.
+- **Index collation.** The SQLite virtual path index (`idx_virtual_path`) in `gdrive_metadata.db` must use `COLLATE NOCASE` to ensure searches use binary index scans regardless of peer casing.
+- **Shared authentication.** Upload streams must use `get_default_auth()` to reuse cached OAuth2 tokens and prevent redundant token refresh calls.
+
