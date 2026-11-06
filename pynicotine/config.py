@@ -237,7 +237,8 @@ class Config:
                 "download_doubleclick": transfer_double_click_action,
                 "upload_doubleclick": transfer_double_click_action,
                 "expand_downloads": "all",
-                "expand_uploads": "all"
+                "expand_uploads": "all",
+                "gdrive_key_path": ""
             },
             "userbrowse": {
                 "expand_folders": True

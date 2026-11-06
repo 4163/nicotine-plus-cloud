@@ -35,6 +35,7 @@ service_account.json
 gdrive_metadata.db*
 
 # Ignore packaging directories and files
+*.exe
 *.json~
 install.txt
 MANIFEST

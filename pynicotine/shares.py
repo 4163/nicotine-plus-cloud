@@ -530,7 +530,7 @@ class Scanner:
                 # No duplicate folder paths
                 continue
 
-            if folder_path.startswith("gdrive://"):
+            if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
                 self.scan_gdrive_folder(folder_path, virtual_name)
             else:
                 self.scan_shared_folder(folder_path, old_mtimes, old_files)
@@ -957,7 +957,7 @@ class Shares:
 
         for shares in share_groups:
             for virtual_name, folder_path, *_unused in shares:
-                if folder_path.startswith("gdrive://"):
+                if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
                     if virtual_path == virtual_name or virtual_path.startswith(virtual_name + "\\"):
                         file_id = self.get_gdrive_file_id(virtual_path)
                         if file_id:
@@ -1152,7 +1152,7 @@ class Shares:
     def add_share(self, folder_path, permission_level=PermissionLevel.PUBLIC, virtual_name=None,
                   share_groups=None, validate_path=True):
 
-        is_gdrive = folder_path.startswith("gdrive://")
+        is_gdrive = folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://")
         if validate_path and not is_gdrive and not os.access(encode_path(folder_path), os.R_OK):
             return None
 
@@ -1249,6 +1249,23 @@ class Shares:
 
     # Scanning #
 
+    def sync_gdrive_shares(self):
+        """Checks for newly uploaded files in Google Drive shares."""
+        share_groups = self.get_shared_folders()
+        for shares in share_groups:
+            for virtual_name, folder_path, *_unused in shares:
+                if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
+                    folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+                    db_path = os.path.join(config.data_folder_path, "gdrive_metadata.db")
+                    try:
+                        from pynicotine.gdrive import GoogleDriveIndexer
+                        indexer = GoogleDriveIndexer(db_path)
+                        new_files = indexer.sync_recent_changes(folder_id, virtual_name)
+                        if new_files > 0:
+                            log.add(_("Google Drive: Synced %s new files for '%s'"), (new_files, virtual_name))
+                    except Exception as err:
+                        log.add(_("Failed to sync Google Drive changes: %s"), (str(err),))
+
     def rebuild_shares(self, use_thread=True):
         return self.rescan_shares(rebuild=True, use_thread=use_thread)
 
@@ -1268,6 +1285,10 @@ class Shares:
 
                 if not init:
                     return None
+
+        # Check for Google Drive updates on scheduled or manual rescans
+        if rescan and not init:
+            self.sync_gdrive_shares()
 
         # Hand over database control to the scanner process
         share_groups = self.get_shared_folders()
@@ -1336,6 +1357,8 @@ class Shares:
 
         for share in share_groups:
             for virtual_name, folder_path, *_unused in share:
+                if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
+                    continue
                 if not os.access(encode_path(folder_path), os.R_OK):
                     unavailable_shares.append((virtual_name, folder_path))
 

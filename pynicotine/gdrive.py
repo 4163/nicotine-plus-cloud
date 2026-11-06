@@ -20,8 +20,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 try:
     import google.auth.transport.requests
@@ -35,30 +36,62 @@ class GoogleDriveAuth:
 
     __slots__ = ("key_path", "credentials", "access_token", "token_expiry", "_lock")
 
-    def __init__(self, key_path: str | Path | None = None) -> None:
-        if key_path is None:
-            # Default lookup paths
-            candidates = [
-                Path("service_account.json"),
-                Path.home() / ".config" / "nicotine" / "service_account.json",
-                Path(__file__).resolve().parent.parent / "service_account.json",
-            ]
-            for c in candidates:
-                if c.exists():
-                    key_path = c
-                    break
-
-        self.key_path = Path(key_path) if key_path else None
+    def __init__(self, key_path: str | Path | None = None, token: str | None = None) -> None:
+        self.access_token: str | None = token
+        self.token_expiry: float = (time.time() + 86400 * 365) if token else 0.0
         self.credentials: Any = None
-        self.access_token: str | None = None
-        self.token_expiry: float = 0.0
         self._lock = threading.Lock()
 
+        # Check environment variable for token if none provided
+        if not self.access_token:
+            env_token = os.environ.get("GDRIVE_TOKEN")
+            if env_token:
+                self.access_token = env_token.strip()
+                self.token_expiry = time.time() + 86400 * 365
+
+        # Check key path candidates
+        if key_path is None and not self.access_token:
+            # 1. Explicitly configured path in transfers configuration
+            try:
+                from pynicotine.config import config
+                cfg_path = config.sections.get("transfers", {}).get("gdrive_key_path")
+                if cfg_path and Path(cfg_path).exists():
+                    key_path = Path(cfg_path)
+            except Exception:
+                pass
+
+        if key_path is None and not self.access_token:
+            # 2. Standard Google Cloud environment variable
+            env_cred = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+            if env_cred and Path(env_cred).exists():
+                key_path = Path(env_cred)
+
+        if key_path is None and not self.access_token:
+            # 3. Nicotine data directory credentials
+            try:
+                from pynicotine.config import config
+                data_key = Path(config.data_folder_path) / "service_account.json"
+                if data_key.exists():
+                    key_path = data_key
+            except Exception:
+                pass
+
+        self.key_path = Path(key_path).resolve() if key_path else None
+
         if self.key_path and self.key_path.exists() and ServiceAccountCredentials:
-            self.credentials = ServiceAccountCredentials.from_service_account_file(
-                str(self.key_path),
-                scopes=["https://www.googleapis.com/auth/drive.readonly"]
-            )
+            try:
+                self.credentials = ServiceAccountCredentials.from_service_account_file(
+                    str(self.key_path),
+                    scopes=["https://www.googleapis.com/auth/drive.readonly"]
+                )
+            except Exception:
+                self.credentials = None
+
+    def get_email(self) -> str | None:
+        """Returns the service account email if configured."""
+        if self.credentials and hasattr(self.credentials, "service_account_email"):
+            return self.credentials.service_account_email
+        return None
 
     def get_access_token(self) -> str:
         """Returns a valid access token, refreshing if necessary."""
@@ -75,6 +108,36 @@ class GoogleDriveAuth:
             self.access_token = self.credentials.token
             self.token_expiry = self.credentials.expiry.timestamp() if self.credentials.expiry else (now + 3600)
             return self.access_token
+
+    def list_shared_folders(self) -> list[dict[str, str]]:
+        """Queries Google Drive for top-level folders shared with the account."""
+        token = self.get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        query = "mimeType = 'application/vnd.google-apps.folder' and trashed = false and sharedWithMe = true"
+        params = {
+            "q": query,
+            "fields": "files(id,name)",
+            "pageSize": 100,
+            "orderBy": "name"
+        }
+        url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return [{"id": f["id"], "name": f["name"]} for f in data.get("files", [])]
+
+    def get_folder_info(self, folder_id: str) -> dict[str, str] | None:
+        """Retrieves folder details for a given folder identifier."""
+        try:
+            token = self.get_access_token()
+            headers = {"Authorization": f"Bearer {token}"}
+            url = f"https://www.googleapis.com/drive/v3/files/{folder_id}?fields=id,name,mimeType"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return {"id": data["id"], "name": data["name"]}
+        except Exception:
+            return None
 
 
 class GoogleDriveStream:
@@ -310,104 +373,244 @@ class GoogleDriveIndexer:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_folder_id ON files(folder_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_virtual_path ON files(virtual_path)")
 
-    def index_folder(self, root_folder_id: str, virtual_root_name: str = "Cloud") -> int:
-        """Recursively lists all files in root_folder_id and indexes them."""
+    def index_folder(
+        self,
+        root_folder_id: str,
+        virtual_root_name: str = "Cloud",
+        progress_callback: Callable[[int, int], None] | None = None
+    ) -> int:
+        """Fast batch indexing of Google Drive folder hierarchy and audio metadata."""
         token = self.auth.get_access_token()
         headers = {"Authorization": f"Bearer {token}"}
 
-        # BFS folder traversal
-        folders_to_visit: list[tuple[str, str]] = [(root_folder_id, virtual_root_name)]
-        total_indexed = 0
+        # Step 1: Rapidly discover all folders
+        folder_params = {
+            "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder'",
+            "pageSize": "1000",
+            "fields": "nextPageToken,files(id,name,parents)",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        folders: dict[str, tuple[str, str | None]] = {}
+        page_token = None
 
-        while folders_to_visit:
-            current_id, current_virtual = folders_to_visit.pop(0)
-
-            # Query files and subfolders in this folder
-            page_token = None
+        while True:
+            if page_token:
+                folder_params["pageToken"] = page_token
+            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(folder_params)}"
+            req = urllib.request.Request(url, headers=headers)
             try:
-                while True:
-                    params = {
-                        "q": f"'{current_id}' in parents and trashed = false",
-                        "pageSize": "1000",
-                        "fields": "nextPageToken,files(id,name,size,mimeType,modifiedTime)",
-                        "supportsAllDrives": "true",
-                        "includeItemsFromAllDrives": "true",
-                    }
-                    if page_token:
-                        params["pageToken"] = page_token
-
-                    url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(params)}"
-                    req = urllib.request.Request(url, headers=headers)
-
-                    data = None
-                    for attempt in range(5):
-                        try:
-                            with urllib.request.urlopen(req) as resp:
-                                data = json.loads(resp.read().decode("utf-8"))
-                                break
-                        except urllib.error.HTTPError as err:
-                            if err.code in (429, 500, 502, 503, 504) and attempt < 4:
-                                time.sleep(1.5 * (2 ** attempt))
-                                continue
-                            raise
-
-                    if data is None:
-                        break
-
-                    files = data.get("files", [])
-                    subfolders: list[tuple[str, str]] = []
-                    file_rows: list[tuple] = []
-
-                    for item in files:
-                        item_id = item["id"]
-                        item_name = item.get("name", "Untitled")
-                        mime = item.get("mimeType", "")
-
-                        if mime == "application/vnd.google-apps.folder":
-                            sub_virtual = f"{current_virtual}\\{item_name}"
-                            subfolders.append((item_id, sub_virtual))
-                        else:
-                            size = int(item.get("size", 0)) if "size" in item else 0
-                            virtual_path = f"{current_virtual}\\{item_name}"
-
-                            # Fast default quality inference based on extension
-                            bitrate, vbr, samplerate, bitdepth, duration = self._infer_metadata(item_name, size)
-
-                            file_rows.append((
-                                item_id,
-                                current_id,
-                                virtual_path,
-                                item_name,
-                                size,
-                                mime,
-                                bitrate,
-                                vbr,
-                                samplerate,
-                                bitdepth,
-                                duration,
-                                time.time()
-                            ))
-
-                    if file_rows:
-                        with sqlite3.connect(str(self.db_path)) as conn:
-                            conn.executemany("""
-                                INSERT OR REPLACE INTO files (
-                                    file_id, folder_id, virtual_path, name, size, mime_type,
-                                    bitrate, vbr, samplerate, bitdepth, duration, mtime
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """, file_rows)
-                        total_indexed += len(file_rows)
-
-                    folders_to_visit.extend(subfolders)
-                    page_token = data.get("nextPageToken")
-                    if not page_token:
-                        break
-
-            except Exception as err:
-                print(f"Warning: could not index folder {current_id} ({current_virtual}): {err}", file=sys.stderr)
+                with urllib.request.urlopen(req) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                time.sleep(1.0)
                 continue
 
+            for f in data.get("files", []):
+                fid = f["id"]
+                name = f.get("name", "Untitled")
+                parents = f.get("parents", [])
+                pid = parents[0] if parents else None
+                folders[fid] = (name, pid)
+
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        # Build folder paths mapping descending from root_folder_id
+        folder_paths: dict[str, str] = {root_folder_id: virtual_root_name}
+
+        def resolve_path(fid: str) -> str | None:
+            if fid in folder_paths:
+                return folder_paths[fid]
+            if fid not in folders:
+                return None
+            fname, fpid = folders[fid]
+            if not fpid:
+                return None
+            parent_resolved = resolve_path(fpid)
+            if parent_resolved:
+                path = f"{parent_resolved}\\{fname}"
+                folder_paths[fid] = path
+                return path
+            return None
+
+        for fid in list(folders.keys()):
+            resolve_path(fid)
+
+        # Step 2: Paginate through all files across the drive
+        file_params = {
+            "q": "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+            "pageSize": "1000",
+            "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime)",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        page_token = None
+        total_indexed = 0
+        total_size = 0
+
+        while True:
+            if page_token:
+                file_params["pageToken"] = page_token
+            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                time.sleep(1.0)
+                continue
+
+            batch_rows = []
+            for item in data.get("files", []):
+                item_id = item["id"]
+                item_name = item.get("name", "Untitled")
+                parents = item.get("parents", [])
+                pid = parents[0] if parents else None
+
+                if not pid or pid not in folder_paths:
+                    continue
+
+                parent_path = folder_paths[pid]
+                virtual_path = f"{parent_path}\\{item_name}"
+                size = int(item.get("size", 0)) if "size" in item else 0
+                mime = item.get("mimeType", "")
+                bitrate, vbr, samplerate, bitdepth, duration = self._infer_metadata(item_name, size)
+
+                batch_rows.append((
+                    item_id,
+                    pid,
+                    virtual_path,
+                    item_name,
+                    size,
+                    mime,
+                    bitrate,
+                    vbr,
+                    samplerate,
+                    bitdepth,
+                    duration,
+                    time.time()
+                ))
+                total_size += size
+
+            if batch_rows:
+                with sqlite3.connect(str(self.db_path)) as conn:
+                    conn.executemany("""
+                        INSERT OR REPLACE INTO files (
+                            file_id, folder_id, virtual_path, name, size, mime_type,
+                            bitrate, vbr, samplerate, bitdepth, duration, mtime
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, batch_rows)
+                total_indexed += len(batch_rows)
+
+                if progress_callback:
+                    try:
+                        progress_callback(total_indexed, total_size)
+                    except Exception:
+                        pass
+
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
         return total_indexed
+
+    def sync_recent_changes(
+        self,
+        root_folder_id: str,
+        virtual_root_name: str = "Cloud"
+    ) -> int:
+        """Incrementally syncs newly added or modified files from Google Drive."""
+        with sqlite3.connect(str(self.db_path)) as conn:
+            row = conn.execute("SELECT MAX(mtime) FROM files").fetchone()
+            last_mtime = row[0] if (row and row[0]) else 0
+
+        if not last_mtime:
+            return self.index_folder(root_folder_id, virtual_root_name)
+
+        token = self.auth.get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+
+        iso_time = datetime.fromtimestamp(last_mtime - 120, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        file_params = {
+            "q": f"trashed = false and modifiedTime > '{iso_time}'",
+            "pageSize": "1000",
+            "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime)",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+
+        # Lookup existing folder paths from SQLite
+        folder_paths = {root_folder_id: virtual_root_name}
+        with sqlite3.connect(str(self.db_path)) as conn:
+            rows = conn.execute("SELECT DISTINCT folder_id, virtual_path FROM files").fetchall()
+            for fid, vpath in rows:
+                if "\\" in vpath:
+                    folder_paths[fid] = vpath.rsplit("\\", 1)[0]
+
+        page_token = None
+        new_count = 0
+
+        while True:
+            if page_token:
+                file_params["pageToken"] = page_token
+            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                break
+
+            batch_rows = []
+            for item in data.get("files", []):
+                mime = item.get("mimeType", "")
+                if mime == "application/vnd.google-apps.folder":
+                    continue
+                item_id = item["id"]
+                item_name = item.get("name", "Untitled")
+                parents = item.get("parents", [])
+                pid = parents[0] if parents else None
+
+                if not pid or pid not in folder_paths:
+                    continue
+
+                parent_path = folder_paths[pid]
+                virtual_path = f"{parent_path}\\{item_name}"
+                size = int(item.get("size", 0)) if "size" in item else 0
+                bitrate, vbr, samplerate, bitdepth, duration = self._infer_metadata(item_name, size)
+
+                batch_rows.append((
+                    item_id,
+                    pid,
+                    virtual_path,
+                    item_name,
+                    size,
+                    mime,
+                    bitrate,
+                    vbr,
+                    samplerate,
+                    bitdepth,
+                    duration,
+                    time.time()
+                ))
+
+            if batch_rows:
+                with sqlite3.connect(str(self.db_path)) as conn:
+                    conn.executemany("""
+                        INSERT OR REPLACE INTO files (
+                            file_id, folder_id, virtual_path, name, size, mime_type,
+                            bitrate, vbr, samplerate, bitdepth, duration, mtime
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, batch_rows)
+                new_count += len(batch_rows)
+
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        return new_count
 
     @staticmethod
     def _infer_metadata(name: str, size: int) -> tuple[int | None, int, int | None, int | None, int | None]:

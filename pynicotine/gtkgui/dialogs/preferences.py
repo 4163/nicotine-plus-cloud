@@ -960,55 +960,12 @@ class SharesPage:
 
     def on_add_gdrive_folder(self, *_args):
 
-        EntryDialog(
+        from pynicotine.gtkgui.dialogs.gdrive import GoogleDriveShareDialog
+
+        GoogleDriveShareDialog(
             application=self.application,
-            title=_("Add Google Drive Share"),
-            message=_("Enter Google Drive Folder ID or URL, and virtual share name:"),
-            action_button_label=_("_Add"),
-            use_second_entry=True,
-            default="",
-            second_default="",
-            callback=self.on_add_gdrive_folder_response
+            shares_page=self
         ).present()
-
-    def on_add_gdrive_folder_response(self, dialog, response_id):
-
-        if response_id != "ok":
-            return
-
-        raw_folder = dialog.get_entry_value().strip()
-        virtual_name_input = dialog.get_second_entry_value().strip()
-
-        if not raw_folder:
-            return
-
-        if "drive.google.com" in raw_folder and "folders/" in raw_folder:
-            folder_id = raw_folder.split("folders/")[-1].split("?")[0].strip("/")
-        elif raw_folder.startswith("gdrive://"):
-            folder_id = raw_folder[len("gdrive://"):].strip("/")
-        else:
-            folder_id = raw_folder
-
-        gdrive_uri = f"gdrive://{folder_id}"
-        virtual_name = core.shares.add_share(
-            gdrive_uri,
-            virtual_name=virtual_name_input or "Google Drive",
-            share_groups=(self.shared_folders, self.buddy_shared_folders, self.trusted_shared_folders),
-            validate_path=False
-        )
-
-        if virtual_name:
-            empty_icon_name = ""
-            self.shares_list_view.add_row([virtual_name, empty_icon_name, gdrive_uri, _("Public")])
-
-            try:
-                from threading import Thread
-                from pynicotine.gdrive import GoogleDriveIndexer
-                db_path = os.path.join(config.data_folder_path, "gdrive_metadata.db")
-                indexer = GoogleDriveIndexer(db_path)
-                Thread(target=indexer.index_folder, args=(folder_id, virtual_name), daemon=True).start()
-            except Exception as err:
-                log.add(_("Failed to start Google Drive indexer: %s"), err)
 
     def on_edit_shared_folder_response(self, dialog, _response_id, iterator):
 
