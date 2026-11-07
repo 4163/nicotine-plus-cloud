@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 
 from datetime import datetime
 
@@ -723,7 +724,8 @@ class SharesPage:
                     "column_type": "text",
                     "title": _("Folder"),
                     "width": 180,
-                    "expand_column": True
+                    "expand_column": True,
+                    "iterator_key": True
                 },
                 "accessible_to": {
                     "column_type": "text",
@@ -818,18 +820,28 @@ class SharesPage:
         unreadable_icon = "dialog-warning-symbolic"
         unreadable_shares = core.shares.check_shares_available()
 
+        all_shares = self.shared_folders + self.buddy_shared_folders + self.trusted_shared_folders
+        virtual_counts = Counter(vn for vn, *_ in all_shares)
+
+        def get_share_icon(vname, fpath):
+            if (vname, fpath) in unreadable_shares:
+                return unreadable_icon
+            if virtual_counts[vname] > 1:
+                return "insert-link-symbolic"
+            return ""
+
         for virtual_name, folder_path, *_unused in self.shared_folders:
-            icon = unreadable_icon if (virtual_name, folder_path) in unreadable_shares else ""
+            icon = get_share_icon(virtual_name, folder_path)
             self.shares_list_view.add_row(
                 [virtual_name, icon, folder_path, _("Public")], select_row=False)
 
         for virtual_name, folder_path, *_unused in self.buddy_shared_folders:
-            icon = unreadable_icon if (virtual_name, folder_path) in unreadable_shares else ""
+            icon = get_share_icon(virtual_name, folder_path)
             self.shares_list_view.add_row(
                 [virtual_name, icon, folder_path, _("Buddies")], select_row=False)
 
         for virtual_name, folder_path, *_unused in self.trusted_shared_folders:
-            icon = unreadable_icon if (virtual_name, folder_path) in unreadable_shares else ""
+            icon = get_share_icon(virtual_name, folder_path)
             self.shares_list_view.add_row(
                 [virtual_name, icon, folder_path, _("Trusted")], select_row=False)
 
@@ -982,11 +994,11 @@ class SharesPage:
         folder_path = self.shares_list_view.get_row_value(iterator, "folder")
         readable = self.shares_list_view.get_row_value(iterator, "readable")
         permission_level = self.PERMISSION_LEVELS.get(new_accessible_to)
-        orig_iterator = self.shares_list_view.iterators[virtual_name]
+        orig_iterator = self.shares_list_view.iterators.get(folder_path, iterator)
 
         self.shares_list_view.remove_row(orig_iterator)
         core.shares.remove_share(
-            virtual_name, share_groups=(self.shared_folders, self.buddy_shared_folders, self.trusted_shared_folders)
+            folder_path, share_groups=(self.shared_folders, self.buddy_shared_folders, self.trusted_shared_folders)
         )
         new_virtual_name = core.shares.add_share(
             folder_path, permission_level=permission_level, virtual_name=new_virtual_name,
@@ -1021,11 +1033,11 @@ class SharesPage:
     def on_remove_shared_folder(self, *_args):
 
         for iterator in reversed(list(self.shares_list_view.get_selected_rows())):
-            virtual_name = self.shares_list_view.get_row_value(iterator, "virtual_name")
-            orig_iterator = self.shares_list_view.iterators[virtual_name]
+            folder_path = self.shares_list_view.get_row_value(iterator, "folder")
+            orig_iterator = self.shares_list_view.iterators.get(folder_path, iterator)
 
             core.shares.remove_share(
-                virtual_name, share_groups=(self.shared_folders, self.buddy_shared_folders, self.trusted_shared_folders)
+                folder_path, share_groups=(self.shared_folders, self.buddy_shared_folders, self.trusted_shared_folders)
             )
             self.shares_list_view.remove_row(orig_iterator)
 

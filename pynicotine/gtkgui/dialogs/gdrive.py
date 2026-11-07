@@ -23,7 +23,7 @@ from pynicotine.core import core
 from pynicotine.gdrive import GoogleDriveAuth, GoogleDriveIndexer, get_default_auth, get_gdrive_db_path
 from pynicotine.gtkgui.widgets import clipboard
 from pynicotine.gtkgui.widgets.combobox import ComboBox
-from pynicotine.gtkgui.widgets.dialogs import Dialog
+from pynicotine.gtkgui.widgets.dialogs import Dialog, MessageDialog
 from pynicotine.gtkgui.widgets.filechooser import FileChooser
 from pynicotine.gtkgui.widgets.theme import add_css_class
 from pynicotine.logfacility import log
@@ -248,6 +248,24 @@ class GoogleDriveShareDialog(Dialog):
         add_css_class(helper, "dim-label")
         inner.append(helper)
 
+        self.link_revealer = Gtk.Revealer()
+        link_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+
+        self.link_check = Gtk.CheckButton(label=_("Link with existing share (merge into single virtual directory)"))
+        self.link_check.connect("toggled", self.on_link_toggled)
+        link_box.append(self.link_check)
+
+        self.link_hint = Gtk.Label(
+            label=_("When linked, files from both Google Drive folders merge into a single Soulseek directory."),
+            xalign=0,
+            wrap=True
+        )
+        add_css_class(self.link_hint, "dim-label")
+        link_box.append(self.link_hint)
+
+        self.link_revealer.set_child(link_box)
+        inner.append(self.link_revealer)
+
     def _update_auth_ui(self) -> None:
         """Updates the authentication card widgets based on the current key."""
         email = self.auth.get_email()
@@ -346,6 +364,7 @@ class GoogleDriveShareDialog(Dialog):
 
         self.selected_folder_name = name
         self.share_name_entry.set_text(name)
+        self._check_existing_share_name()
         self._validate()
 
     def on_link_entry_changed(self, entry: Gtk.Entry) -> None:
@@ -370,10 +389,24 @@ class GoogleDriveShareDialog(Dialog):
         if name and not self.share_name_entry.get_text().strip():
             self.share_name_entry.set_text(name)
         self.selected_folder_name = name
+        self._check_existing_share_name()
         self._validate()
 
     def on_share_name_changed(self, *_args) -> None:
+        self._check_existing_share_name()
         self._validate()
+
+    def on_link_toggled(self, *_args) -> None:
+        self._validate()
+
+    def _check_existing_share_name(self) -> None:
+        name = self.share_name_entry.get_text().strip()
+        existing_names = [vn for group in core.shares.get_shared_folders() for vn, *_ in group]
+        if name and name in existing_names:
+            self.link_revealer.set_reveal_child(True)
+        else:
+            self.link_revealer.set_reveal_child(False)
+            self.link_check.set_active(False)
 
     def _extract_folder_id(self, text: str) -> str:
         if "drive.google.com" in text and "folders/" in text:
@@ -398,13 +431,56 @@ class GoogleDriveShareDialog(Dialog):
         if not folder_id or not virtual_name:
             return
 
+        is_linked = self.link_check.get_active()
+
+        if is_linked:
+            self.spinner.start()
+            self.add_button.set_sensitive(False)
+
+            def check_worker():
+                try:
+                    db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
+                    indexer = GoogleDriveIndexer(db_path, auth=self.auth)
+                    conflicts = indexer.detect_conflicts(folder_id, virtual_name)
+                except Exception as err:
+                    conflicts = []
+                    log.add(_("Error checking Google Drive folder conflicts: %s"), (str(err),))
+
+                GLib.idle_add(self._on_conflict_check_done, conflicts, folder_id, virtual_name)
+
+            threading.Thread(target=check_worker, daemon=True).start()
+            return
+
+        self._complete_add_share(folder_id, virtual_name, allow_duplicate=False)
+
+    def _on_conflict_check_done(self, conflicts: list[str], folder_id: str, virtual_name: str) -> None:
+        self.spinner.stop()
+        self.add_button.set_sensitive(True)
+
+        if conflicts:
+            conflict_sample = "\n".join(f"• {c}" for c in conflicts[:5])
+            if len(conflicts) > 5:
+                conflict_sample += f"\n... and {len(conflicts) - 5} more"
+
+            MessageDialog(
+                application=self.application,
+                title=_("Linking Conflict"),
+                message=_("Multiple identical file names conflict with each other. Linking rejected to prevent transfer errors."),
+                long_message=conflict_sample
+            ).present()
+            return
+
+        self._complete_add_share(folder_id, virtual_name, allow_duplicate=True)
+
+    def _complete_add_share(self, folder_id: str, virtual_name: str, allow_duplicate: bool) -> None:
         gdrive_uri = f"gdrive://{folder_id}"
 
         # Add share to global config so scanner process reads it
         added_name = core.shares.add_share(
             gdrive_uri,
             virtual_name=virtual_name,
-            validate_path=False
+            validate_path=False,
+            allow_duplicate_virtual=allow_duplicate
         )
 
         # Also sync Preferences SharesPage if dialog was opened from Preferences
@@ -417,14 +493,15 @@ class GoogleDriveShareDialog(Dialog):
                     self.shares_page.buddy_shared_folders,
                     self.shares_page.trusted_shared_folders
                 ),
-                validate_path=False
+                validate_path=False,
+                allow_duplicate_virtual=allow_duplicate
             )
-            if added_name in self.shares_page.shares_list_view.iterators:
+            if gdrive_uri in self.shares_page.shares_list_view.iterators:
                 self.shares_page.shares_list_view.remove_row(
-                    self.shares_page.shares_list_view.iterators[added_name]
+                    self.shares_page.shares_list_view.iterators[gdrive_uri]
                 )
-            empty_icon_name = ""
-            self.shares_page.shares_list_view.add_row([added_name, empty_icon_name, gdrive_uri, _("Public")])
+            icon = "insert-link-symbolic" if allow_duplicate else ""
+            self.shares_page.shares_list_view.add_row([added_name, icon, gdrive_uri, _("Public")])
 
         # Persist config to disk
         config.write_configuration()
