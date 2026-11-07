@@ -531,12 +531,18 @@ class Scanner:
                 continue
 
             if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
-                self.scan_gdrive_folder(folder_path, virtual_name)
+                linked_paths = [
+                    fp for vn, fp, *_ in shared_folder_paths
+                    if vn == virtual_name and (fp.startswith("gdrive:") or fp.startswith("gdrive://"))
+                ]
+                self.scan_gdrive_folder(linked_paths, virtual_name)
+                for lp in linked_paths:
+                    self.processed_share_paths.add(lp)
             else:
                 self.scan_shared_folder(folder_path, old_mtimes, old_files)
+                self.processed_share_paths.add(folder_path)
 
             self.processed_share_names.add(virtual_name)
-            self.processed_share_paths.add(folder_path)
 
         # Save data to databases
         Shares.close_shares(self.share_dbs)
@@ -569,26 +575,34 @@ class Scanner:
 
         return False
 
-    def scan_gdrive_folder(self, shared_folder_path, virtual_share_name):
+    def scan_gdrive_folder(self, shared_folder_paths, virtual_share_name):
         """Build shares from local SQLite Google Drive metadata database."""
         from pynicotine.gdrive import get_gdrive_db_path
         db_path = get_gdrive_db_path()
         if not db_path:
             return
 
-        folder_id = shared_folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+        if isinstance(shared_folder_paths, str):
+            folder_paths = [shared_folder_paths]
+        else:
+            folder_paths = shared_folder_paths
+
         if self.rebuild:
             try:
                 from pynicotine.gdrive import GoogleDriveIndexer
                 indexer = GoogleDriveIndexer(db_path)
-                indexer.index_folder(folder_id, virtual_share_name)
+                for folder_path in folder_paths:
+                    folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+                    indexer.index_folder(folder_id, virtual_share_name)
             except Exception:
                 pass
         elif self.rescan:
             try:
                 from pynicotine.gdrive import GoogleDriveIndexer
                 indexer = GoogleDriveIndexer(db_path)
-                indexer.sync_recent_changes(folder_id, virtual_share_name)
+                for folder_path in folder_paths:
+                    folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+                    indexer.sync_recent_changes(folder_id, virtual_share_name)
             except Exception:
                 pass
 
@@ -1124,7 +1138,7 @@ class Shares:
 
         return shared_public_folders, shared_buddy_folders, shared_trusted_folders
 
-    def get_normalized_virtual_name(self, virtual_name, shared_folders=None):
+    def get_normalized_virtual_name(self, virtual_name, shared_folders=None, allow_duplicate=False):
 
         if shared_folders is None:
             public_shares, buddy_shares, trusted_shares = self.get_shared_folders()
@@ -1141,6 +1155,9 @@ class Shares:
         if virtual_name in {".", ".."}:
             virtual_name = virtual_name.replace(".", "_")
 
+        if allow_duplicate:
+            return virtual_name
+
         new_virtual_name = str(virtual_name)
 
         # Check if virtual share name is already in use
@@ -1152,7 +1169,7 @@ class Shares:
         return new_virtual_name
 
     def add_share(self, folder_path, permission_level=PermissionLevel.PUBLIC, virtual_name=None,
-                  share_groups=None, validate_path=True):
+                  share_groups=None, validate_path=True, allow_duplicate_virtual=False):
 
         is_gdrive = folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://")
         if validate_path and not is_gdrive and not os.access(encode_path(folder_path), os.R_OK):
@@ -1168,7 +1185,8 @@ class Shares:
         default_virtual_name = "Google Drive" if is_gdrive else folder_path.rstrip(os.sep).rpartition(os.sep)[-1]
         virtual_name = core.shares.get_normalized_virtual_name(
             virtual_name or default_virtual_name,
-            shared_folders=(public_shares + buddy_shares + trusted_shares)
+            shared_folders=(public_shares + buddy_shares + trusted_shares),
+            allow_duplicate=allow_duplicate_virtual
         )
         permission_level_shares = {
             PermissionLevel.PUBLIC: public_shares,
@@ -1193,9 +1211,28 @@ class Shares:
                 if (virtual_name_or_folder_path in (virtual_name, folder_path)
                         or folder_path == normalized_folder_path):
                     shares.remove((virtual_name, folder_path))
+                    if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
+                        try:
+                            from pynicotine.gdrive import GoogleDriveIndexer, get_gdrive_db_path
+                            db_path = get_gdrive_db_path()
+                            if db_path:
+                                fid = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+                                GoogleDriveIndexer(db_path).remove_folder_index(fid)
+                            Shares.get_gdrive_file_id.cache_clear()
+                        except Exception:
+                            pass
                     return True
 
         return False
+
+    def get_linked_shares(self, virtual_name):
+        """Returns all folder paths associated with a given virtual share name."""
+        paths = []
+        for shares in self.get_shared_folders():
+            for vn, fp, *_ in shares:
+                if vn == virtual_name:
+                    paths.append(fp)
+        return paths
 
     @staticmethod
     def close_shares(share_dbs):
