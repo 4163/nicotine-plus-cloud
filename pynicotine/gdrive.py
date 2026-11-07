@@ -430,9 +430,15 @@ class GoogleDriveIndexer:
                     samplerate INTEGER,
                     bitdepth INTEGER,
                     duration INTEGER,
-                    mtime REAL
+                    mtime REAL,
+                    root_folder_id TEXT
                 )
             """)
+            col_info = conn.execute("PRAGMA table_info(files)").fetchall()
+            col_names = [c[1] for c in col_info]
+            if "root_folder_id" not in col_names:
+                conn.execute("ALTER TABLE files ADD COLUMN root_folder_id TEXT")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_root_folder_id ON files(root_folder_id)")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sync_state (
                     key TEXT PRIMARY KEY,
@@ -512,7 +518,8 @@ class GoogleDriveIndexer:
     def _parse_file_row(
         self,
         item: dict[str, Any],
-        folder_paths: dict[str, str]
+        folder_paths: dict[str, str],
+        root_folder_id: str | None = None
     ) -> tuple[Any, ...] | None:
         """Constructs a database row tuple for an item if it belongs to folder_paths."""
         parents = item.get("parents", [])
@@ -546,8 +553,74 @@ class GoogleDriveIndexer:
             samplerate,
             bitdepth,
             duration,
-            mtime
+            mtime,
+            root_folder_id
         )
+
+    def detect_conflicts(self, root_folder_id: str, target_virtual_name: str) -> list[str]:
+        """Checks for conflicting virtual paths between root_folder_id and existing indexed files."""
+        token = self.auth.get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+
+        folder_paths = self._discover_folder_paths(root_folder_id, target_virtual_name, headers)
+
+        file_params = {
+            "q": "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+            "pageSize": "1000",
+            "fields": "nextPageToken,files(id,name,parents)",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        page_token = None
+        conflicts: list[str] = []
+
+        with sqlite3.connect(str(self.db_path)) as conn:
+            while True:
+                if page_token:
+                    file_params["pageToken"] = page_token
+                url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
+                req = urllib.request.Request(url, headers=headers)
+                try:
+                    with urllib.request.urlopen(req, timeout=15.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                except Exception:
+                    break
+
+                candidate_paths = []
+                for item in data.get("files", []):
+                    parents = item.get("parents", [])
+                    pid = parents[0] if parents else None
+                    if pid and pid in folder_paths:
+                        item_name = item.get("name", "Untitled")
+                        parent_path = folder_paths[pid]
+                        vpath = f"{parent_path}\\{item_name}"
+                        candidate_paths.append((vpath, item["id"]))
+
+                if candidate_paths:
+                    for vpath, item_id in candidate_paths:
+                        row = conn.execute(
+                            "SELECT virtual_path FROM files WHERE virtual_path = ? COLLATE NOCASE AND file_id != ? LIMIT 1",
+                            (vpath, item_id)
+                        ).fetchone()
+                        if row:
+                            conflicts.append(row[0])
+                            if len(conflicts) >= 10:
+                                return conflicts
+
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    break
+
+        return conflicts
+
+    def remove_folder_index(self, root_folder_id: str) -> None:
+        """Removes all indexed files and sync state for a specific root folder."""
+        with sqlite3.connect(str(self.db_path)) as conn:
+            conn.execute(
+                "DELETE FROM files WHERE root_folder_id = ? OR folder_id = ?",
+                (root_folder_id, root_folder_id)
+            )
+            conn.execute("DELETE FROM sync_state WHERE key = ?", (f"last_sync_{root_folder_id}",))
 
     def index_folder(
         self,
@@ -589,7 +662,7 @@ class GoogleDriveIndexer:
 
             batch_rows = []
             for item in data.get("files", []):
-                row = self._parse_file_row(item, folder_paths)
+                row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
                 if row:
                     batch_rows.append(row)
                     total_size += row[4]
@@ -599,8 +672,8 @@ class GoogleDriveIndexer:
                     conn.executemany("""
                         INSERT OR REPLACE INTO files (
                             file_id, folder_id, virtual_path, name, size, mime_type,
-                            bitrate, vbr, samplerate, bitdepth, duration, mtime
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            bitrate, vbr, samplerate, bitdepth, duration, mtime, root_folder_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, batch_rows)
                 total_indexed += len(batch_rows)
 
@@ -630,17 +703,6 @@ class GoogleDriveIndexer:
         virtual_root_name: str = "Cloud"
     ) -> int:
         """Incrementally syncs newly added, modified, or trashed files from Google Drive."""
-        with sqlite3.connect(str(self.db_path)) as conn:
-            row = conn.execute(
-                "SELECT count(*) FROM files WHERE folder_id = ? OR virtual_path LIKE ? || '\\%'",
-                (root_folder_id, virtual_root_name)
-            ).fetchone()
-            file_count = row[0] if row else 0
-
-        if file_count == 0:
-            return self.index_folder(root_folder_id, virtual_root_name)
-
-        start_sync_time = datetime.now(timezone.utc)
         sync_key = f"last_sync_{root_folder_id}"
 
         with sqlite3.connect(str(self.db_path)) as conn:
@@ -648,13 +710,9 @@ class GoogleDriveIndexer:
             last_sync_iso = row[0] if row else None
 
         if not last_sync_iso:
-            with sqlite3.connect(str(self.db_path)) as conn:
-                row = conn.execute("SELECT MAX(mtime) FROM files").fetchone()
-                last_mtime = row[0] if (row and row[0]) else 0
-            if last_mtime:
-                last_sync_iso = datetime.fromtimestamp(max(0, last_mtime - 120), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            else:
-                last_sync_iso = datetime.fromtimestamp(time.time() - 86400, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return self.index_folder(root_folder_id, virtual_root_name)
+
+        start_sync_time = datetime.now(timezone.utc)
 
         token = self.auth.get_access_token()
         headers = {"Authorization": f"Bearer {token}"}
@@ -690,7 +748,7 @@ class GoogleDriveIndexer:
 
             batch_rows = []
             for item in data.get("files", []):
-                row = self._parse_file_row(item, folder_paths)
+                row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
                 if row:
                     batch_rows.append(row)
 
@@ -699,8 +757,8 @@ class GoogleDriveIndexer:
                     conn.executemany("""
                         INSERT OR REPLACE INTO files (
                             file_id, folder_id, virtual_path, name, size, mime_type,
-                            bitrate, vbr, samplerate, bitdepth, duration, mtime
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            bitrate, vbr, samplerate, bitdepth, duration, mtime, root_folder_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, batch_rows)
                 new_count += len(batch_rows)
 
