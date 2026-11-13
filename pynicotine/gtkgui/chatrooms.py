@@ -1119,10 +1119,12 @@ class ChatRoom:
 
     def room_ticker_added(self, msg):
 
-        if msg.username == core.users.login_username:
+        username = msg.ticker.username
+
+        if username == core.users.login_username:
             return
 
-        self.unread_room_wall_users.add(msg.username)
+        self.unread_room_wall_users.add(username)
         self.update_room_wall_label()
 
     def room_ticker_removed(self, msg):
