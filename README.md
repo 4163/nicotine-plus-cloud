@@ -61,12 +61,11 @@ Procedures for pulling changes from upstream Nicotine+, testing cloud features, 
    ```cmd
    git log --oneline HEAD..upstream/master
    ```
-3. **Preserve modified hook points.** When merging or rebasing upstream commits, ensure the following integration points are preserved:
-   - `pynicotine/shares.py`: `Scanner.scan_gdrive_folder()`, `Shares.get_gdrive_file_id()`, `Shares.virtual2real()` routing for `gdrive://`, `Shares.add_share()`, `Shares.check_shares()`, and `Shares.sync_gdrive_shares()`.
-   - `pynicotine/uploads.py`: `Uploads._open_file()` handling of `gdrive://` URIs and `(OSError, RuntimeError)` exceptions.
-   - `pynicotine/config.py`: `gdrive_key_path` default configuration entry.
-   - `pynicotine/gtkgui/dialogs/preferences.py`: `on_add_gdrive_folder()` and browser link handling for `gdrive://` paths.
-   - `pynicotine/gtkgui/ui/settings/shares.ui`: `_add_gdrive_folder_button` toolbar button.
+3. **Preserve cloud integration points.** When merging or rebasing upstream commits, verify these patched files keep their cloud hooks intact:
+   - `pynicotine/shares.py`: Virtual-to-cloud path routing (`gdrive://`), SQLite metadata lookups, incremental rescans, and union share linking.
+   - `pynicotine/uploads.py`: Upload candidate readability checks and `GoogleDriveStream` dispatch for cloud URIs.
+   - `pynicotine/config.py`: Service account key configuration defaults (`gdrive_key_path`).
+   - `pynicotine/gtkgui/`: Google Drive folder picker dialog and browser link handlers for cloud paths.
 
 ### 2. Testing and validation
 
