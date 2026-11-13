@@ -178,6 +178,9 @@ class Uploads(Transfers):
     @staticmethod
     def _get_current_file_size(file_path):
 
+        if file_path and file_path.startswith("gdrive://"):
+            return None
+
         try:
             new_size = os.path.getsize(encode_path(file_path))
 
@@ -272,6 +275,9 @@ class Uploads(Transfers):
     def is_file_readable(virtual_path, real_path):
 
         try:
+            if real_path and real_path.startswith("gdrive://"):
+                return True
+
             if os.access(encode_path(real_path), os.R_OK):
                 return True
 

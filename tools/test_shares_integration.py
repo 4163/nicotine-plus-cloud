@@ -33,6 +33,10 @@ print(f"virtual2real result: {real_path}")
 assert real_path == f"gdrive://{file_id}", f"Expected gdrive://{file_id}, got {real_path}"
 print("virtual2real verification passed successfully!")
 
+from pynicotine.uploads import Uploads
+assert Uploads.is_file_readable(virtual_sample, real_path), "Uploads.is_file_readable should return True for gdrive:// paths"
+print("Uploads.is_file_readable verification passed successfully!")
+
 print("\nTesting GoogleDriveStream instantiation as performed in uploads.py...")
 from pynicotine.gdrive import GoogleDriveStream
 stream = GoogleDriveStream(file_id=file_id, file_size=1024 * 1024)
