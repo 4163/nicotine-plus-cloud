@@ -24,9 +24,9 @@ Do not read source files, config files, or directory trees.
 
 Read guidelines (everything in Low) plus a surface-level pass over the codebase. No deep dives.
 
-- Walk the root directory tree and note the layout.
+- Walk the root directory tree and note the layout (`pynicotine/`, `tools/`).
 - Read package manifests, dependency manifests, or config files (if present).
-- Skim entry points and main scripts, but do not open individual helper modules or trace execution flow.
+- Skim cloud integration entry points (`pynicotine/gdrive.py`, `pynicotine/shares.py`, `pynicotine/uploads.py`) and `tools/`, but do not open individual upstream modules or trace execution flow.
 
 Do not use subagents.
 
