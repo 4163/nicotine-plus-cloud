@@ -25,6 +25,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:
+    import requests
+except ImportError:
+    requests = None
+
+try:
     import google.auth.transport.requests
     from google.oauth2.service_account import Credentials as ServiceAccountCredentials
 except ImportError:
@@ -407,10 +412,69 @@ class GoogleDriveStream:
 class GoogleDriveIndexer:
     """Recursively scans Google Drive folders and maintains SQLite cache."""
 
-    def __init__(self, db_path: str | Path, auth: GoogleDriveAuth | None = None) -> None:
+    _UPSERT_FILES_SQL = """
+        INSERT OR REPLACE INTO files (
+            file_id, folder_id, virtual_path, name, size, mime_type,
+            bitrate, vbr, samplerate, bitdepth, duration, mtime, root_folder_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        auth: GoogleDriveAuth | None = None,
+        cache_folders: bool = False,
+    ) -> None:
         self.db_path = Path(db_path)
-        self.auth = auth or GoogleDriveAuth()
+        self.auth = auth or get_default_auth()
+        self._cache_folders = cache_folders
+        self._folders_cache: dict[str, tuple[str, str | None]] | None = None
+        self._session = requests.Session() if requests is not None else None
         self._init_db()
+
+    def _fetch_json(self, url: str, headers: dict[str, str], max_retries: int = 3) -> dict[str, Any]:
+        """Fetches JSON from Drive API with keep-alive and bounded retries for transient errors."""
+        last_error: Exception | None = None
+        for attempt in range(max_retries):
+            try:
+                if self._session is not None:
+                    resp = self._session.get(url, headers=headers, timeout=15.0)
+                    if resp.status_code >= 400:
+                        if resp.status_code < 500 and resp.status_code != 429:
+                            raise urllib.error.HTTPError(
+                                url, resp.status_code, resp.reason or "", resp.headers, None
+                            )
+                        raise urllib.error.HTTPError(
+                            url, resp.status_code, resp.reason or "", resp.headers, None
+                        )
+                    return resp.json()
+
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                if err.code < 500 and err.code != 429:
+                    raise
+                last_error = err
+            except Exception as err:
+                if requests is not None and isinstance(err, requests.RequestException):
+                    last_error = err
+                elif isinstance(err, (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError)):
+                    last_error = err
+                else:
+                    raise
+
+            if attempt < max_retries - 1:
+                time.sleep(0.5 * (attempt + 1))
+
+        assert last_error is not None
+        raise last_error
+
+    def _get_changes_start_token(self, headers: dict[str, str]) -> str:
+        """Fetches the current Google Drive changes startPageToken."""
+        url = "https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true"
+        data = self._fetch_json(url, headers)
+        return str(data["startPageToken"])
 
     def _init_db(self) -> None:
         """Creates the metadata tables and indices if not present."""
@@ -461,37 +525,38 @@ class GoogleDriveIndexer:
         headers: dict[str, str]
     ) -> dict[str, str]:
         """Discovers folder hierarchy descending from root_folder_id."""
-        folder_params = {
-            "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder'",
-            "pageSize": "1000",
-            "fields": "nextPageToken,files(id,name,parents)",
-            "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true",
-        }
-        folders: dict[str, tuple[str, str | None]] = {}
-        page_token = None
+        if self._cache_folders and self._folders_cache is not None:
+            folders = self._folders_cache
+        else:
+            folder_params = {
+                "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder'",
+                "pageSize": "1000",
+                "fields": "nextPageToken,files(id,name,parents)",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            folders = {}
+            page_token = None
 
-        while True:
-            if page_token:
-                folder_params["pageToken"] = page_token
-            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(folder_params)}"
-            req = urllib.request.Request(url, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except Exception:
-                break
+            while True:
+                if page_token:
+                    folder_params["pageToken"] = page_token
+                url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(folder_params)}"
+                data = self._fetch_json(url, headers)
 
-            for f in data.get("files", []):
-                fid = f["id"]
-                name = f.get("name", "Untitled")
-                parents = f.get("parents", [])
-                pid = parents[0] if parents else None
-                folders[fid] = (name, pid)
+                for f in data.get("files", []):
+                    fid = f["id"]
+                    name = f.get("name", "Untitled")
+                    parents = f.get("parents", [])
+                    pid = parents[0] if parents else None
+                    folders[fid] = (name, pid)
 
-            page_token = data.get("nextPageToken")
-            if not page_token:
-                break
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    break
+
+            if self._cache_folders:
+                self._folders_cache = folders
 
         folder_paths: dict[str, str] = {root_folder_id: virtual_root_name}
 
@@ -579,10 +644,8 @@ class GoogleDriveIndexer:
                 if page_token:
                     file_params["pageToken"] = page_token
                 url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
-                req = urllib.request.Request(url, headers=headers)
                 try:
-                    with urllib.request.urlopen(req, timeout=15.0) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
+                    data = self._fetch_json(url, headers)
                 except Exception:
                     break
 
@@ -620,7 +683,80 @@ class GoogleDriveIndexer:
                 "DELETE FROM files WHERE root_folder_id = ? OR folder_id = ?",
                 (root_folder_id, root_folder_id)
             )
-            conn.execute("DELETE FROM sync_state WHERE key = ?", (f"last_sync_{root_folder_id}",))
+            conn.execute(
+                "DELETE FROM sync_state WHERE key IN (?, ?)",
+                (f"last_sync_{root_folder_id}", f"changes_token_{root_folder_id}")
+            )
+
+    def _prune_stale_rows(
+        self,
+        conn: sqlite3.Connection,
+        root_folder_id: str,
+        virtual_root_name: str,
+        folder_paths: dict[str, str],
+        seen_ids: set[str],
+    ) -> int:
+        """Deletes rows for root_folder_id that were absent from a full live scan."""
+        stale_ids = [
+            (fid,)
+            for (fid,) in conn.execute(
+                "SELECT file_id FROM files WHERE root_folder_id = ?", (root_folder_id,)
+            ).fetchall()
+            if fid not in seen_ids
+        ]
+
+        prefix = f"{virtual_root_name}\\"
+        other_roots = conn.execute(
+            "SELECT 1 FROM files WHERE (virtual_path = ? OR substr(virtual_path, 1, ?) = ?) "
+            "AND root_folder_id IS NOT NULL AND root_folder_id != ? LIMIT 1",
+            (virtual_root_name, len(prefix), prefix, root_folder_id),
+        ).fetchone()
+
+        for fid, folder_id, vpath in conn.execute(
+            "SELECT file_id, folder_id, virtual_path FROM files WHERE root_folder_id IS NULL"
+        ).fetchall():
+            if fid in seen_ids:
+                continue
+            if folder_id in folder_paths or (
+                not other_roots and (vpath == virtual_root_name or vpath.startswith(prefix))
+            ):
+                stale_ids.append((fid,))
+
+        if stale_ids:
+            conn.executemany("DELETE FROM files WHERE file_id = ?", stale_ids)
+
+        return len(stale_ids)
+
+    def _fetch_folder_files(
+        self,
+        folder_id: str,
+        folder_paths: dict[str, str],
+        root_folder_id: str,
+        headers: dict[str, str],
+    ) -> list[tuple[Any, ...]]:
+        """Fetches live non-folder files directly inside folder_id."""
+        params = {
+            "q": f"'{folder_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+            "pageSize": "1000",
+            "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime,createdTime)",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        rows: list[tuple[Any, ...]] = []
+        page_token = None
+        while True:
+            if page_token:
+                params["pageToken"] = page_token
+            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(params)}"
+            data = self._fetch_json(url, headers)
+            for item in data.get("files", []):
+                row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
+                if row:
+                    rows.append(row)
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+        return rows
 
     def index_folder(
         self,
@@ -633,66 +769,76 @@ class GoogleDriveIndexer:
         token = self.auth.get_access_token()
         headers = {"Authorization": f"Bearer {token}"}
 
+        # Capture the changes token before scanning so changes made mid-scan replay next sync
+        start_page_token = self._get_changes_start_token(headers)
+
         # Step 1: Rapidly discover all folders
         folder_paths = self._discover_folder_paths(root_folder_id, virtual_root_name, headers)
 
-        # Step 2: Paginate through all files across the drive
-        file_params = {
-            "q": "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
-            "pageSize": "1000",
-            "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime,createdTime)",
-            "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true",
-        }
-        page_token = None
+        # Step 2: Query scoped by parents for small/medium trees, else full Drive sweep
         total_indexed = 0
         total_size = 0
+        seen_ids: set[str] = set()
 
-        while True:
-            if page_token:
-                file_params["pageToken"] = page_token
-            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
-            req = urllib.request.Request(url, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except Exception:
-                time.sleep(1.0)
-                continue
+        if len(folder_paths) <= 150:
+            folder_ids = list(folder_paths.keys())
+            queries = [
+                f"({' or '.join(f'{chr(39)}{fid}{chr(39)} in parents' for fid in folder_ids[i:i + 25])}) "
+                "and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+                for i in range(0, len(folder_ids), 25)
+            ]
+        else:
+            queries = ["trashed = false and mimeType != 'application/vnd.google-apps.folder'"]
 
-            batch_rows = []
-            for item in data.get("files", []):
-                row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
-                if row:
-                    batch_rows.append(row)
-                    total_size += row[4]
+        for query in queries:
+            file_params = {
+                "q": query,
+                "pageSize": "1000",
+                "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime,createdTime)",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            page_token = None
 
-            if batch_rows:
-                with sqlite3.connect(str(self.db_path)) as conn:
-                    conn.executemany("""
-                        INSERT OR REPLACE INTO files (
-                            file_id, folder_id, virtual_path, name, size, mime_type,
-                            bitrate, vbr, samplerate, bitdepth, duration, mtime, root_folder_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, batch_rows)
-                total_indexed += len(batch_rows)
+            while True:
+                if page_token:
+                    file_params["pageToken"] = page_token
+                url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
+                data = self._fetch_json(url, headers)
 
-                if progress_callback:
-                    try:
-                        progress_callback(total_indexed, total_size)
-                    except Exception:
-                        pass
+                batch_rows = []
+                for item in data.get("files", []):
+                    row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
+                    if row:
+                        batch_rows.append(row)
+                        seen_ids.add(row[0])
+                        total_size += row[4]
 
-            page_token = data.get("nextPageToken")
-            if not page_token:
-                break
+                if batch_rows:
+                    with sqlite3.connect(str(self.db_path)) as conn:
+                        conn.executemany(self._UPSERT_FILES_SQL, batch_rows)
+                    total_indexed += len(batch_rows)
 
-        # Record initial sync timestamp
+                    if progress_callback:
+                        try:
+                            progress_callback(total_indexed, total_size)
+                        except Exception:
+                            pass
+
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    break
+
+        # Prune files removed or moved out since the previous scan and record sync state
         iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
         with sqlite3.connect(str(self.db_path)) as conn:
-            conn.execute(
+            self._prune_stale_rows(conn, root_folder_id, virtual_root_name, folder_paths, seen_ids)
+            conn.executemany(
                 "INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)",
-                (f"last_sync_{root_folder_id}", iso_now)
+                [
+                    (f"last_sync_{root_folder_id}", iso_now),
+                    (f"changes_token_{root_folder_id}", start_page_token),
+                ],
             )
 
         return total_indexed
@@ -702,111 +848,135 @@ class GoogleDriveIndexer:
         root_folder_id: str,
         virtual_root_name: str = "Cloud"
     ) -> int:
-        """Incrementally syncs newly added, modified, or trashed files from Google Drive."""
+        """Incrementally syncs added, modified, moved, or deleted files via the Drive changes feed."""
         sync_key = f"last_sync_{root_folder_id}"
+        token_key = f"changes_token_{root_folder_id}"
 
         with sqlite3.connect(str(self.db_path)) as conn:
-            row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (sync_key,)).fetchone()
-            last_sync_iso = row[0] if row else None
+            row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (token_key,)).fetchone()
+            changes_token = row[0] if row else None
 
-        if not last_sync_iso:
+        if not changes_token:
             return self.index_folder(root_folder_id, virtual_root_name)
 
         start_sync_time = datetime.now(timezone.utc)
-
         token = self.auth.get_access_token()
         headers = {"Authorization": f"Bearer {token}"}
 
-        # Step 1: Discover all folders to capture any newly created subfolders
         folder_paths = self._discover_folder_paths(root_folder_id, virtual_root_name, headers)
 
-        # Step 2: Query files modified or created since last sync
-        file_params = {
-            "q": (
-                f"trashed = false and mimeType != 'application/vnd.google-apps.folder' and "
-                f"(modifiedTime > '{last_sync_iso}' or createdTime > '{last_sync_iso}')"
-            ),
+        params = {
+            "pageToken": changes_token,
             "pageSize": "1000",
-            "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime,createdTime)",
+            "fields": (
+                "nextPageToken,newStartPageToken,"
+                "changes(fileId,removed,file(id,name,parents,size,mimeType,modifiedTime,createdTime,trashed))"
+            ),
             "supportsAllDrives": "true",
             "includeItemsFromAllDrives": "true",
+            "includeRemoved": "true",
         }
 
-        page_token = None
-        new_count = 0
+        upsert_rows: list[tuple[Any, ...]] = []
+        delete_ids: list[tuple[str]] = []
+        moved_out_ids: list[tuple[str, str]] = []
+        changed_folders: set[str] = set()
+        folder_changed = False
+        new_start_token: str | None = None
+        page_token: str | None = changes_token
 
-        while True:
-            if page_token:
-                file_params["pageToken"] = page_token
-            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
-            req = urllib.request.Request(url, headers=headers)
+        while page_token:
+            params["pageToken"] = page_token
+            url = f"https://www.googleapis.com/drive/v3/changes?{urllib.parse.urlencode(params)}"
             try:
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except Exception:
-                break
+                data = self._fetch_json(url, headers)
+            except urllib.error.HTTPError as err:
+                if err.code == 410:
+                    with sqlite3.connect(str(self.db_path)) as conn:
+                        conn.execute("DELETE FROM sync_state WHERE key = ?", (token_key,))
+                    return self.index_folder(root_folder_id, virtual_root_name)
+                raise
 
-            batch_rows = []
-            for item in data.get("files", []):
+            for change in data.get("changes", []):
+                file_id = change.get("fileId")
+                if not file_id:
+                    continue
+
+                item = change.get("file") or {}
+                if change.get("removed") or item.get("trashed"):
+                    delete_ids.append((file_id,))
+                    folder_changed = True
+                    continue
+
+                if item.get("mimeType") == "application/vnd.google-apps.folder":
+                    folder_changed = True
+                    if file_id in folder_paths:
+                        changed_folders.add(file_id)
+                    continue
+
                 row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
                 if row:
-                    batch_rows.append(row)
+                    upsert_rows.append(row)
+                else:
+                    moved_out_ids.append((file_id, root_folder_id))
 
-            if batch_rows:
-                with sqlite3.connect(str(self.db_path)) as conn:
-                    conn.executemany("""
-                        INSERT OR REPLACE INTO files (
-                            file_id, folder_id, virtual_path, name, size, mime_type,
-                            bitrate, vbr, samplerate, bitdepth, duration, mtime, root_folder_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, batch_rows)
-                new_count += len(batch_rows)
-
+            if "newStartPageToken" in data:
+                new_start_token = str(data["newStartPageToken"])
+                break
             page_token = data.get("nextPageToken")
-            if not page_token:
-                break
 
-        # Step 3: Remove recently trashed files
-        trash_params = {
-            "q": f"trashed = true and modifiedTime > '{last_sync_iso}'",
-            "pageSize": "1000",
-            "fields": "nextPageToken,files(id)",
-            "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true",
-        }
-        page_token = None
-        trashed_ids = []
-        while True:
-            if page_token:
-                trash_params["pageToken"] = page_token
-            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(trash_params)}"
-            req = urllib.request.Request(url, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except Exception:
-                break
-
-            for item in data.get("files", []):
-                trashed_ids.append((item["id"],))
-
-            page_token = data.get("nextPageToken")
-            if not page_token:
-                break
-
-        if trashed_ids:
+        if changed_folders:
             with sqlite3.connect(str(self.db_path)) as conn:
-                conn.executemany("DELETE FROM files WHERE file_id = ?", trashed_ids)
+                for cfid in changed_folders:
+                    has_rows = conn.execute(
+                        "SELECT 1 FROM files WHERE folder_id = ? LIMIT 1", (cfid,)
+                    ).fetchone()
+                    if not has_rows:
+                        upsert_rows.extend(self._fetch_folder_files(cfid, folder_paths, root_folder_id, headers))
 
-        # Update last sync timestamp
         iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
-        with sqlite3.connect(str(self.db_path)) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)",
-                (sync_key, iso_now)
-            )
+        changed_count = len(upsert_rows)
 
-        return new_count
+        with sqlite3.connect(str(self.db_path)) as conn:
+            if upsert_rows:
+                conn.executemany(self._UPSERT_FILES_SQL, upsert_rows)
+            if delete_ids:
+                cursor = conn.executemany("DELETE FROM files WHERE file_id = ?", delete_ids)
+                changed_count += max(cursor.rowcount, 0)
+            if moved_out_ids:
+                cursor = conn.executemany(
+                    "DELETE FROM files WHERE file_id = ? AND root_folder_id = ?", moved_out_ids
+                )
+                changed_count += max(cursor.rowcount, 0)
+
+            if folder_changed:
+                pruned_ids: list[tuple[str]] = []
+                renamed_rows: list[tuple[str, str]] = []
+                for fid, folder_id, vpath, name in conn.execute(
+                    "SELECT file_id, folder_id, virtual_path, name FROM files WHERE root_folder_id = ?",
+                    (root_folder_id,),
+                ).fetchall():
+                    parent_vpath = folder_paths.get(folder_id)
+                    if parent_vpath is None:
+                        pruned_ids.append((fid,))
+                    else:
+                        expected_vpath = f"{parent_vpath}\\{name}"
+                        if vpath != expected_vpath:
+                            renamed_rows.append((expected_vpath, fid))
+
+                if pruned_ids:
+                    conn.executemany("DELETE FROM files WHERE file_id = ?", pruned_ids)
+                    changed_count += len(pruned_ids)
+                if renamed_rows:
+                    conn.executemany("UPDATE files SET virtual_path = ? WHERE file_id = ?", renamed_rows)
+                    changed_count += len(renamed_rows)
+
+            updates = [(sync_key, iso_now)]
+            if new_start_token:
+                updates.append((token_key, new_start_token))
+            conn.executemany("INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)", updates)
+
+        return changed_count
 
     @staticmethod
     def _infer_metadata(name: str, size: int) -> tuple[int | None, int, int | None, int | None, int | None]:

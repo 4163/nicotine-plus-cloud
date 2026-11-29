@@ -270,11 +270,11 @@ class Scanner:
                  "files", "streams", "mtimes", "word_index", "processed_share_names",
                  "processed_share_paths", "current_file_index", "current_folder_count",
                  "lowercase_paths", "share_filters", "file_filter_regex", "folder_filter_regex",
-                 "num_previous_folders")
+                 "num_previous_folders", "gdrive_key_path", "_gdrive_indexer")
 
     def __init__(self, writer, share_groups, share_db_paths: dict[str, str], init: bool = False, rescan: bool = True,
                  rebuild: bool = False, reveal_buddy_shares: bool = False, reveal_trusted_shares: bool = False,
-                 num_previous_folders: int = 0, share_filters=None):
+                 num_previous_folders: int = 0, share_filters=None, gdrive_key_path: str = ""):
 
         self.writer = writer
         self.share_groups = share_groups
@@ -287,6 +287,8 @@ class Scanner:
         self.reveal_trusted_shares = reveal_trusted_shares
         self.num_previous_folders = num_previous_folders
         self.share_filters = share_filters
+        self.gdrive_key_path = gdrive_key_path
+        self._gdrive_indexer = None
         self.files = {}
         self.streams = {}
         self.mtimes = {}
@@ -582,34 +584,40 @@ class Scanner:
 
     def scan_gdrive_folder(self, shared_folder_paths, virtual_share_name: str) -> None:
         """Build shares from local SQLite Google Drive metadata database."""
-        from pynicotine.gdrive import get_gdrive_db_path
+        from pynicotine.gdrive import GoogleDriveIndexer, get_default_auth, get_gdrive_db_path
+
         db_path = get_gdrive_db_path()
+        if not db_path and (self.rebuild or self.rescan):
+            db_path = os.path.join(config.data_folder_path, "gdrive_metadata.db")
         if not db_path:
             return
 
-        if isinstance(shared_folder_paths, str):
-            folder_paths = [shared_folder_paths]
-        else:
-            folder_paths = shared_folder_paths
+        folder_paths = [shared_folder_paths] if isinstance(shared_folder_paths, str) else shared_folder_paths
 
-        if self.rebuild:
+        if self.rebuild or self.rescan:
             try:
-                from pynicotine.gdrive import GoogleDriveIndexer
-                indexer = GoogleDriveIndexer(db_path)
+                self.writer.send(
+                    ScannerLogMessage(
+                        _("Syncing Google Drive share '%(name)s'…"),
+                        {"name": virtual_share_name},
+                    )
+                )
+                if self._gdrive_indexer is None:
+                    auth = get_default_auth(self.gdrive_key_path or None)
+                    self._gdrive_indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True)
                 for folder_path in folder_paths:
                     folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
-                    indexer.index_folder(folder_id, virtual_share_name)
-            except Exception:
-                pass
-        elif self.rescan:
-            try:
-                from pynicotine.gdrive import GoogleDriveIndexer
-                indexer = GoogleDriveIndexer(db_path)
-                for folder_path in folder_paths:
-                    folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
-                    indexer.sync_recent_changes(folder_id, virtual_share_name)
-            except Exception:
-                pass
+                    if self.rebuild:
+                        self._gdrive_indexer.index_folder(folder_id, virtual_share_name)
+                    else:
+                        self._gdrive_indexer.sync_recent_changes(folder_id, virtual_share_name)
+            except Exception as err:
+                self.writer.send(
+                    ScannerLogMessage(
+                        _("Google Drive sync failed for '%(name)s': %(error)s"),
+                        {"name": virtual_share_name, "error": str(err)},
+                    )
+                )
 
         with sqlite3.connect(str(db_path)) as conn:
             rows = conn.execute("""
@@ -1446,7 +1454,8 @@ class Shares:
                 len(self.share_dbs.get(destination, {}))
                 for destination in ("public_streams", "buddy_streams", "trusted_streams")
             ),
-            share_filters=config.sections["transfers"]["share_filters"]
+            share_filters=config.sections["transfers"]["share_filters"],
+            gdrive_key_path=config.sections["transfers"].get("gdrive_key_path", "")
         )
         scanner_process = context.Process(target=scanner.run, daemon=True)
         return scanner_process, reader, writer
@@ -1514,6 +1523,7 @@ class Shares:
 
         # Scanning done, load shares in the main process again
         if successful:
+            Shares.get_gdrive_file_id.cache_clear()
             try:
                 self.load_shares(
                     self.share_dbs, self.share_db_paths, destinations={
