@@ -5,7 +5,7 @@
 
 # Soulseek Protocol Documentation
 
-[Last updated on November 3, 2026](https://github.com/nicotine-plus/nicotine-plus/commits/master/doc/SLSKPROTOCOL.md)
+[Last updated on November 25, 2026](https://github.com/nicotine-plus/nicotine-plus/commits/master/doc/SLSKPROTOCOL.md)
 
 Since the official Soulseek client and server is proprietary software, this
 documentation has been compiled thanks to years of reverse engineering efforts.
@@ -198,6 +198,14 @@ please report them.
 | `Remote file error`                  | Sent by Soulseek NS in response to legacy download requests |
 | `User limit of x megabytes exceeded` | Exclusive to Nicotine+, no longer used in Nicotine+ >=3.1.1 |
 | `User limit of x files exceeded`     | Exclusive to Nicotine+, no longer used in Nicotine+ >=3.1.1 |
+
+
+## Reserved Path Specifiers
+
+| Specifier | Description                                       |
+|-----------|---------------------------------------------------|
+| `\`       | Path separator, only backslash is valid           |
+| `@@abcde` | Randomized share root prefix (used by SoulseekQt) |
 
 
 ## File Attribute Types
@@ -578,17 +586,14 @@ response. As a consequence, stats can be outdated.
         1.  **uint32** *status*  
             See [User Status Codes](#user-status-codes)
         2.  **uint32** *upload speed*
-        3.  **uint32** *upload number*  
-            Number of uploaded files, previously used for number of downloaded
-            files in old versions of Soulseek. Used to grow indefinitely, but
-            now rolls over after a certain point. The value increments when
-            sending a [SendUploadSpeed](#server-code-121) server message.
-        4.  **uint32** *unknown*
+        3.  **uint32** *upload number* `DEPRECATED`
+        4.  **uint32** *unknown* `OBSOLETE`  
+            Value is always `0`
         5.  **uint32** *number of files*
         6.  **uint32** *number of folders*
         7.  If *status* is away/online
-            1.  **string** *country code*  
-                Uppercase country code
+            1.  **string** *country code* `DEPRECATED`  
+                Uppercase country code (deprecated due to outdated data)
 
 
 ## Server Code 6
@@ -718,18 +723,19 @@ Requirements include:
     6.  **uint32** *number of user stats*
     7.  Iterate for *number of user stats*
         1.  **uint32** *upload speed*
-        2.  **uint32** *upload number*
-        3.  **uint32** *unknown*
+        2.  **uint32** *upload number* `DEPRECATED`
+        3.  **uint32** *unknown* `OBSOLETE`  
+            Value is always `0`
         4.  **uint32** *number of files*
         5.  **uint32** *number of folders*
     8.  **uint32** *number of slots full*
     9.  Iterate for *number of slots full*
-        1.  **uint32** *slots full*  
+        1.  **uint32** *slots full* `OBSOLETE`  
             Boolean value `1` or `0`, see [UploadSlotsFull](#server-code-40)
     10. **uint32** *number of user country codes*
     11. Iterate for *number of user country codes*
-        1.  **string** *country code*  
-            Uppercase country code
+        1.  **string** *country code* `DEPRECATED`  
+            Uppercase country code (deprecated due to outdated data)
     12. If private room
         1.  **string** *owner*
         2.  **uint32** *number of operators in room*
@@ -766,14 +772,15 @@ The server tells us someone has just joined a room we're in.
     2.  **string** *username*
     3.  **uint32** *status*
     4.  **uint32** *upload speed*
-    5.  **uint32** *upload number*
-    6.  **uint32** *unknown*
+    5.  **uint32** *upload number* `DEPRECATED`
+    6.  **uint32** *unknown* `OBSOLETE`  
+        Value is always `0`
     7.  **uint32** *number of files*
     8.  **uint32** *number of folders*
-    9.  **uint32** *slots full*  
+    9.  **uint32** *slots full* `OBSOLETE`  
         Boolean value `1` or `0`, see [UploadSlotsFull](#server-code-40)
-    10. **string** *country code*  
-        Uppercase country code
+    10. **string** *country code* `DEPRECATED`  
+        Uppercase country code (deprecated due to outdated data)
 
 
 ## Server Code 17
@@ -1008,6 +1015,12 @@ The server sends this to indicate a change in a user's stats, if we have
 joined the same chat room. We can also request a user's stats by sending
 the message to the server.
 
+The server increments the value of the upload number attribute when
+receiving a [SendUploadSpeed](#server-code-121) message, and rolls it over
+after a certain point. In old versions of Soulseek, the attribute was
+connected to the [SendDownloadSpeed](#server-code-34) message instead,
+and never rolled over.
+
 ### Data Order
 
   - Send
@@ -1015,8 +1028,9 @@ the message to the server.
   - Receive
     1.  **string** *username*
     2.  **uint32** *upload speed*
-    3.  **uint32** *upload number*
-    4.  **uint32** *unknown*
+    3.  **uint32** *upload number* `DEPRECATED`  
+    4.  **uint32** *unknown* `OBSOLETE`  
+        Value is always `0`
     5.  **uint32** *number of files*
     6.  **uint32** *number of folders*
 
@@ -1361,16 +1375,20 @@ sources.
 
   - Send
     1.  **uint32** *token*
-    2.  **string** *file path*
-    3.  **string** *folder path*
+    2.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
+    3.  **string** *folder path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     4.  **uint64** *file size*
     5.  **uint32** *checksum*
     6.  **uint8** *unknown*
   - Receive
     1.  **string** *username*
     2.  **uint32** *token*
-    3.  **string** *file path*
-    4.  **string** *folder path*
+    3.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
+    4.  **string** *folder path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     5.  **uint64** *file size*
     6.  **uint32** *checksum*
 
@@ -1411,18 +1429,19 @@ We send this to get a global list of all users online.
     5.  **uint32** *number of user stats*
     6.  Iterate for *number of user stats*
         1.  **uint32** *upload speed*
-        2.  **uint32** *upload number*
-        3.  **uint32** *unknown*
+        2.  **uint32** *upload number* `DEPRECATED`
+        3.  **uint32** *unknown* `OBSOLETE`  
+            Value is always `0`
         4.  **uint32** *number of files*
         5.  **uint32** *number of folders*
     7.  **uint32** *number of slots full*
     8.  Iterate for *number of slots full*
-        1.  **uint32** *slots full*  
+        1.  **uint32** *slots full* `OBSOLETE`  
             Boolean value `1` or `0`, see [UploadSlotsFull](#server-code-40)
     9. **uint32** *number of user country codes*
     10. Iterate for *number of user country codes*
-        1.  **string** *country code*  
-            Uppercase country code
+        1.  **string** *country code* `DEPRECATED`  
+            Uppercase country code (deprecated due to outdated data)
 
 
 ## Server Code 68
@@ -1793,7 +1812,7 @@ walls.
     2.  **uint32** *number of tickers*
     3.  Iterate for *number of tickers*
         1.  **string** *username*
-        2.  **string** *content*
+        2.  **string** *message*
 
 
 ## Server Code 114
@@ -1812,7 +1831,7 @@ walls.
   - Receive
     1.  **string** *room name*
     2.  **string** *username*
-    3.  **string** *content*
+    3.  **string** *message*
 
 
 ## Server Code 115
@@ -1847,7 +1866,7 @@ walls.
 
   - Send
     1.  **string** *room name*
-    2.  **string** *content*
+    2.  **string** *message*
   - Receive
     -   *No Message*
 
@@ -2633,31 +2652,35 @@ A peer responds with a list of shared files after we've sent a
   - Send
     1.  **uint32** *number of folders*
     2.  Iterate *number of folders*
-        1.  **string** *folder path*
+        1.  **string** *folder path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         2.  **uint32** *number of files*
         3.  Iterate *number of files*
             1.  **uint8** *code*  
                 Value is always `1`
             2.  **string** *basename*
             3.  **uint64** *file size*
-            4.  **string** *file extension*
+            4.  **string** *file extension* `DEPRECATED`  
+                Always empty in modern clients (historically `mp3` in Soulseek NS)
             5.  **uint32** *number of attributes*
             6.  Iterate for *number of attributes*
                 1.  **uint32** *attribute code*  
                     See [File Attribute Types](#file-attribute-types)
                 2.  **uint32** *attribute value*
-    3.  **uint32** *unknown*  
-        Official clients always send a value of `0`
+    3.  **uint32** *unknown* `OBSOLETE`  
+        Value is always `0`
     4.  **uint32** *number of private folders*
     5.  Iterate *number of private folders*
-        1.  **string** *folder path*
+        1.  **string** *folder path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         2.  **uint32** *number of files*
         3.  Iterate *number of files*
             1.  **uint8** *code*  
                 Value is always `1`
             2.  **string** *basename*
             3.  **uint64** *file size*
-            4.  **string** *file extension*
+            4.  **string** *file extension* `DEPRECATED`  
+                Always empty in modern clients (historically `mp3` in Soulseek NS)
             5.  **uint32** *number of attributes*
             6.  Iterate for *number of attributes*
                 1.  **uint32** *attribute code*  
@@ -2668,33 +2691,37 @@ A peer responds with a list of shared files after we've sent a
     1.  zlib decompress
     2.  **uint32** *number of folders*
     3.  Iterate *number of folders*
-        1.  **string** *folder path*
+        1.  **string** *folder path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         2.  **uint32** *number of files*
         3.  Iterate *number of files*
             1.  **uint8** *code*  
-                Value is always `1`
+                Reject message if value is `0`
             2.  **string** *basename*
             3.  **uint64** *file size*
-            4.  **string** *file extension*
+            4.  **string** *file extension* `DEPRECATED`  
+                Always empty in modern clients (historically `mp3` in Soulseek NS)
             5.  **uint32** *number of attributes*
             6.  Iterate for *number of attributes*
                 1.  **uint32** *attribute code*  
                     See [File Attribute Types](#file-attribute-types)
                 2.  **uint32** *attribute value*
-    4.  Optional
-        1.  **uint32** *unknown*  
-            Official clients always send a value of `0`
-    5.  Optional
+    4.  Optional (not sent by older Nicotine+ versions)
+        1.  **uint32** *unknown* `OBSOLETE`  
+            Value is always `0`
+    5.  Optional (not sent by Soulseek NS)
         1.  **uint32** *number of private folders*
         2.  Iterate *number of private folders*
-            1.  **string** *folder path*
+            1.  **string** *folder path*  
+                See [Reserved Path Specifiers](#reserved-path-specifiers)
             2.  **uint32** *number of files*
             3.  Iterate *number of files*
                 1.  **uint8** *code*  
-                    Value is always `1`
+                    Reject message if value is `0`
                 2.  **string** *basename*
                 3.  **uint64** *file size*
-                4.  **string** *file extension*
+                4.  **string** *file extension* `DEPRECATED`  
+                    Always empty in modern clients (historically `mp3` in Soulseek NS)
                 5.  **uint32** *number of attributes*
                 6.  Iterate for *number of attributes*
                     1.  **uint32** *attribute code*  
@@ -2738,10 +2765,11 @@ from original [FileSearch](#server-code-26), [UserSearch](#server-code-42) or
     4.  Iterate for *number of results*
         1.  **uint8** *code*  
             Value is always `1`
-        2.  **string** *file path*
+        2.  **string** *file path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         3.  **uint64** *file size*
-        4.  **string** *file extension*  
-            SoulseekNS requires `mp3` to show attributes
+        4.  **string** *file extension* `DEPRECATED`  
+            Always empty in modern clients (historically `mp3` in Soulseek NS)
         5.  **uint32** *number of attributes*
         6.  Iterate for *number of attributes*
             1.  **uint32** *attribute code*  
@@ -2750,16 +2778,17 @@ from original [FileSearch](#server-code-26), [UserSearch](#server-code-42) or
     5.  **bool** *slot available*
     6.  **uint32** *upload speed*
     7.  **uint32** *number of queued uploads*
-    8.  **uint32** *unknown*
-        Official clients always send a value of `0`
+    8.  **uint32** *unknown* `OBSOLETE`  
+        Value is always `0`
     9.  **uint32** *number of privately shared results*
     10. Iterate for *number of privately shared results*
-        1.  **uint8** *code*
+        1.  **uint8** *code*  
             Value is always `1`
-        2.  **string** *file path*
+        2.  **string** *file path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         3.  **uint64** *file size*
-        4.  **string** *file extension*  
-            SoulseekNS requires `mp3` to show attributes
+        4.  **string** *file extension* `DEPRECATED`  
+            Always empty in modern clients (historically `mp3` in Soulseek NS)
         5.  **uint32** *number of attributes*
         6.  Iterate for *number of attributes*
             1.  **uint32** *attribute code*  
@@ -2772,12 +2801,13 @@ from original [FileSearch](#server-code-26), [UserSearch](#server-code-42) or
     3.  **uint32** *token*
     4.  **uint32** *number of results*
     5.  Iterate for *number of results*
-        1.  **uint8** *code*
-            Value is always `1`
-        2.  **string** *file path*
+        1.  **uint8** *code*  
+            Reject message if value is `0`
+        2.  **string** *file path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         3.  **uint64** *file size*
-        4.  **string** *file extension*  
-            Always blank from SoulseekQt clients
+        4.  **string** *file extension* `DEPRECATED`  
+            Always empty in modern clients (historically `mp3` in Soulseek NS)
         5.  **uint32** *number of attributes*
         6.  Iterate for *number of attributes*
             1.  **uint32** *attribute code*  
@@ -2786,18 +2816,19 @@ from original [FileSearch](#server-code-26), [UserSearch](#server-code-42) or
     6.  **bool** *slot available*
     7.  **uint32** *upload speed*
     8.  **uint32** *number of queued uploads*
-    9.  Optional
-        1.  **uint32** *unknown*  
-            Official clients always send a value of `0`
-    10. Optional
+    9.  Optional (not sent by older Nicotine+ versions)
+        1.  **uint32** *unknown* `OBSOLETE`  
+            Value is always `0`
+    10. Optional (not sent by Soulseek NS)
         1.  **uint32** *number of privately shared results*
         2.  Iterate for *number of privately shared results*
             1.  **uint8** *code*  
-                Value is always `1`
-            2.  **string** *file path*
+                Reject message if value is `0`
+            2.  **string** *file path*  
+                See [Reserved Path Specifiers](#reserved-path-specifiers)
             3.  **uint64** *file size*
-            4.  **string** *file extension*  
-                Always blank from SoulseekQt clients
+            4.  **string** *file extension* `DEPRECATED`  
+                Always empty in modern clients (historically `mp3` in Soulseek NS)
             5.  **uint32** *number of attributes*
             6.  Iterate for *number of attributes*
                 1.  **uint32** *attribute code*  
@@ -2882,18 +2913,20 @@ after we've sent a [FolderContentsRequest](#peer-code-36).
 
   - Send
     1.  **uint32** *token*
-    2.  **string** *folder path*
+    2.  **string** *folder path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     3.  **uint32** *number of folders*
     4.  Iterate for *number of folders*
-        1.  **string** *folder path*
+        1.  **string** *folder path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         2.  **uint32** *number of files*
         3.  Iterate *number of files*
-            1.  **uint8** *code*
+            1.  **uint8** *code*  
                 Value is always `1`
             2.  **string** *basename*
             3.  **uint64** *file size*
-            4.  **string** *file extension*  
-                Always blank from SoulseekQt clients
+            4.  **string** *file extension* `DEPRECATED`  
+                Always empty in modern clients (historically `mp3` in Soulseek NS)
             5.  **uint32** *number of attributes*
             6.  Iterate for *number of attributes*
                 1.  **uint32** *attribute code*  
@@ -2903,18 +2936,20 @@ after we've sent a [FolderContentsRequest](#peer-code-36).
   - Receive
     1.  zlib decompress
     2.  **uint32** *token*
-    3.  **string** *folder path*
+    3.  **string** *folder path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     4.  **uint32** *number of folders*
     5.  Iterate for *number of folders*
-        1.  **string** *folder path*
+        1.  **string** *folder path*  
+            See [Reserved Path Specifiers](#reserved-path-specifiers)
         2.  **uint32** *number of files*
         3.  Iterate *number of files*
             1.  **uint8** *code*  
-                Value is always `1`
+                Reject message if value is `0`
             2.  **string** *basename*
             3.  **uint64** *file size*
-            4.  **string** *file extension*  
-                Always blank from SoulseekQt clients
+            4.  **string** *file extension* `DEPRECATED`  
+                Always empty in modern clients (historically `mp3` in Soulseek NS)
             5.  **uint32** *number of attributes*
             6.  Iterate for *number of attributes*
                 1.  **uint32** *attribute code*  
@@ -2942,14 +2977,16 @@ still understand such requests.
     1.  **uint32** *direction*  
         See [Transfer Directions](#transfer-directions)
     2.  **uint32** *token*
-    3.  **string** *file path*
+    3.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     4.  If direction == 1 (upload)
         1.  **uint64** *file size*
   - Receive
     1.  **uint32** *direction*  
         See [Transfer Directions](#transfer-directions)
     2.  **uint32** *token*
-    3.  **string** *file path*
+    3.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     4.  If direction == 1 (upload)
         1.  **uint64** *file size*
 
@@ -3023,9 +3060,11 @@ We either accept the upload request, or tell the reason for rejecting it.
 ### Data Order
 
   - Send
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
   - Receive
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
 
 
 ## Peer Code 43
@@ -3039,9 +3078,11 @@ send a [TransferRequest](#peer-code-40) to us.
 ### Data Order
 
   - Send
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
   - Receive
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
 
 
 ## Peer Code 44
@@ -3053,10 +3094,12 @@ The peer replies with the upload queue placement of the requested file.
 ### Data Order
 
   - Send
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     2.  **uint32** *place*
   - Receive
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     2.  **uint32** *place*
 
 
@@ -3072,9 +3115,11 @@ the message if the transfer finished.
 ### Data Order
 
   - Send
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
   - Receive
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
 
 
 ## Peer Code 50
@@ -3088,11 +3133,13 @@ list of the recipient.
 ### Data Order
 
   - Send
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     2.  **string** *reason*  
         See [Transfer Rejection Reasons](#transfer-rejection-reasons)
   - Receive
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
     2.  **string** *reason*  
         See [Transfer Rejection Reasons](#transfer-rejection-reasons)
 
@@ -3106,9 +3153,11 @@ This message is sent when asking for the upload queue placement of a file.
 ### Data Order
 
   - Send
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
   - Receive
-    1.  **string** *file path*
+    1.  **string** *file path*  
+        See [Reserved Path Specifiers](#reserved-path-specifiers)
 
 
 ## Peer Code 52
@@ -3395,7 +3444,7 @@ SoulseekQt in early 2026.
 
 This documentation exists thanks to efforts from the following projects:
 
- - Nicotine+ (Hyriand, daelstorm, mathiascode)
+ - Nicotine+ (Hyriand, daelstorm, mathiascode, slook)
  - aioslsk (JurgenR)
  - slskd (jpdillingham)
  - Museek+ (lbponey)

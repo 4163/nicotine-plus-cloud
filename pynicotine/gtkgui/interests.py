@@ -17,6 +17,7 @@ from pynicotine.gtkgui.widgets.popupmenu import UserPopupMenu
 from pynicotine.gtkgui.widgets.treeview import TreeView
 from pynicotine.gtkgui.widgets.theme import USER_STATUS_ICON_NAMES
 from pynicotine.gtkgui.widgets.theme import get_flag_icon_name
+from pynicotine.search import SearchMode
 from pynicotine.slskmessages import UserStatus
 from pynicotine.utils import humanize
 from pynicotine.utils import human_speed
@@ -419,7 +420,7 @@ class Interests:
         for iterator in list_view.get_selected_rows():
             item = list_view.get_row_value(iterator, column_id)
 
-            core.search.do_search(item, mode="global")
+            core.search.do_search(item, mode=SearchMode.GLOBAL)
             return
 
     def on_refresh_recommendations(self, *_args):
@@ -490,25 +491,28 @@ class Interests:
 
         for index, similar_user in enumerate(reversed(users)):
             username = similar_user.username
-            status = core.users.statuses.get(username, UserStatus.OFFLINE)
-            country_code = core.users.countries.get(username, "")
-            stats = core.users.watched.get(username)
+            watched_user = core.users.watched.get(username)
             rating = index + (1000 * (similar_user.rating or 0))  # Preserve default sort order
 
-            if stats is not None:
+            if watched_user is not None:
+                stats = watched_user.stats
+                status = stats.status or UserStatus.OFFLINE
                 upload_speed = stats.upload_speed or 0
                 num_files = stats.num_files or 0
                 num_folders = stats.num_folders or 0
+                country_code = stats.country_code
             else:
+                status = UserStatus.OFFLINE
                 upload_speed = 0
                 num_files = 0
                 num_folders = 0
+                country_code = ""
 
             h_upload_speed = human_speed(upload_speed) if upload_speed > 0 else ""
             h_num_files = humanize(num_files)
 
             self.similar_users_list_view.add_row([
-                USER_STATUS_ICON_NAMES[status],
+                USER_STATUS_ICON_NAMES.get(status, ""),
                 get_flag_icon_name(country_code),
                 username,
                 h_upload_speed,
@@ -546,9 +550,9 @@ class Interests:
         if iterator is None:
             return
 
-        status_icon_name = USER_STATUS_ICON_NAMES.get(msg.status)
+        status_icon_name = USER_STATUS_ICON_NAMES.get(msg.status, "")
 
-        if status_icon_name and status_icon_name != self.similar_users_list_view.get_row_value(iterator, "status"):
+        if status_icon_name != self.similar_users_list_view.get_row_value(iterator, "status"):
             self.similar_users_list_view.set_row_value(iterator, "status", status_icon_name)
 
     def user_stats(self, msg):

@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: 2022-2026 Nicotine+ Contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from __future__ import annotations
+
 import time
 
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
-from dataclasses import field
-from queue import Empty
-from queue import SimpleQueue
+from dataclasses import dataclass, field
+from queue import Empty, SimpleQueue
 from threading import Thread
 
 
@@ -149,6 +149,8 @@ EVENT_NAMES = {
     "shared-file-list-progress",
     "shared-file-list-request",
     "shared-file-list-response",
+    "shared-file-list-save-failed",
+    "shared-file-list-saved",
     "shares-ready",
     "shares-scanning",
     "shares-unavailable",
@@ -239,7 +241,7 @@ class Events:
         self._scheduler_thread = None
         self._is_active = False
 
-    def enable(self):
+    def enable(self) -> None:
 
         if self._is_active:
             return
@@ -253,7 +255,7 @@ class Events:
         ):
             self.connect(event_name, callback)
 
-    def connect(self, event_name, function):
+    def connect(self, event_name: str, function: Callable) -> None:
 
         if event_name not in EVENT_NAMES:
             raise ValueError(f"Unknown event {event_name}")
@@ -265,10 +267,10 @@ class Events:
 
         self._callbacks[event_name].append(function)
 
-    def disconnect(self, event_name, function):
+    def disconnect(self, event_name: str, function: Callable) -> None:
         self._callbacks[event_name].remove(function)
 
-    def emit(self, event_name, *args, **kwargs):
+    def emit(self, event_name: str, *args, **kwargs) -> None:
 
         for function in self._callbacks[event_name]:
             try:
@@ -283,18 +285,18 @@ class Events:
 
                 if core.pluginhandler is None or not core.pluginhandler.is_plugin_loaded(module_name):
                     core.quit()
-                    raise error
+                    raise
 
                 # Exception occurred in a plugin, log a message and continue
                 core.pluginhandler.show_plugin_error(module_name, error)
 
-    def emit_main_thread(self, event_name, *args, **kwargs):
-        self._thread_events.put_nowait(ThreadEvent(event_name, args, kwargs))
+    def emit_main_thread(self, event_name: str, *args, **kwargs) -> None:
+        self._thread_events.put_nowait(ThreadEvent(event_name=event_name, args=args, kwargs=kwargs))
 
-    def invoke_main_thread(self, callback, *args, **kwargs):
+    def invoke_main_thread(self, callback: Callable, *args, **kwargs) -> None:
         self.emit_main_thread("thread-callback", callback, *args, **kwargs)
 
-    def schedule(self, delay, callback, callback_args=None, repeat=False):
+    def schedule(self, delay: int, callback: Callable, callback_args=None, repeat: bool = False):
 
         if delay <= 0:
             return None
@@ -306,18 +308,25 @@ class Events:
             callback_args = ()
 
         self._pending_scheduler_events.put_nowait(
-            SchedulerEvent(self._scheduler_event_id, next_time, delay, repeat, callback, callback_args)
+            SchedulerEvent(
+                event_id=self._scheduler_event_id,
+                next_time=next_time,
+                delay=delay,
+                repeat=repeat,
+                callback=callback,
+                callback_args=callback_args
+            )
         )
         return self._scheduler_event_id
 
-    def schedule_at(self, timestamp, callback, callback_args=None):
+    def schedule_at(self, timestamp: float, callback: Callable, callback_args=None):
         delay = (timestamp - time.time())
         return self.schedule(delay, callback, callback_args, repeat=False)
 
-    def cancel_scheduled(self, event_id):
-        self._pending_scheduler_events.put_nowait(SchedulerEvent(event_id, next_time=None))
+    def cancel_scheduled(self, event_id: int) -> None:
+        self._pending_scheduler_events.put_nowait(SchedulerEvent(event_id=event_id, next_time=None))
 
-    def process_thread_events(self):
+    def process_thread_events(self) -> bool:
         """Called by the main loop 10 times per second to emit thread events in
         the main thread.
 
@@ -334,17 +343,14 @@ class Events:
                 break
 
         if not event_list:
-            if not self._is_active:
-                return False
-
-            return True
+            return self._is_active
 
         for event in event_list:
             self.emit(event.event_name, *event.args, **event.kwargs)
 
         return True
 
-    def _run_scheduler(self):
+    def _run_scheduler(self) -> None:
 
         while self._is_active:
             # Scheduled events additions/removals from other threads
@@ -383,7 +389,7 @@ class Events:
 
             self._scheduler_events.pop(event.event_id, None)
 
-    def _start(self):
+    def _start(self) -> None:
 
         if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
             return
@@ -391,10 +397,10 @@ class Events:
         self._scheduler_thread = Thread(target=self._run_scheduler, name="SchedulerThread")
         self._scheduler_thread.start()
 
-    def _thread_callback(self, callback, *args, **kwargs):
+    def _thread_callback(self, callback: Callable, *args, **kwargs) -> None:
         callback(*args, **kwargs)
 
-    def _quit(self):
+    def _quit(self) -> None:
 
         # Ensure any remaining events are processed
         self.process_thread_events()

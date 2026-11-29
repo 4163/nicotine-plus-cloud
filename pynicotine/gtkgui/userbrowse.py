@@ -34,7 +34,6 @@ from pynicotine.gtkgui.widgets.theme import add_css_class
 from pynicotine.gtkgui.widgets.theme import get_file_type_icon_name
 from pynicotine.gtkgui.widgets.theme import remove_css_class
 from pynicotine.gtkgui.widgets.treeview import TreeView
-from pynicotine.slskmessages import FileListMessage
 from pynicotine.slskmessages import UserStatus
 from pynicotine.utils import human_size
 from pynicotine.utils import humanize
@@ -74,6 +73,8 @@ class UserBrowses(IconNotebook):
             ("shared-file-list-failed", self.shared_file_list_failed),
             ("shared-file-list-progress", self.shared_file_list_progress),
             ("shared-file-list-response", self.shared_file_list),
+            ("shared-file-list-save-failed", self.shared_file_list_save_failed),
+            ("shared-file-list-saved", self.shared_file_list_saved),
             ("user-browse-remove-user", self.remove_user),
             ("user-browse-show-user", self.show_user),
             ("user-status", self.user_status)
@@ -171,12 +172,12 @@ class UserBrowses(IconNotebook):
         if page is not None:
             self.set_user_status(page.container, msg.username, msg.status)
 
-    def shared_file_list_failed(self, username, is_offline=False):
+    def shared_file_list_failed(self, username, is_offline=False, disk_error=None):
 
         page = self.pages.get(username)
 
         if page is not None:
-            page.shared_file_list_failed(is_offline)
+            page.shared_file_list_failed(is_offline, disk_error)
 
     def shared_file_list_progress(self, username, _sock, position, total):
 
@@ -184,6 +185,20 @@ class UserBrowses(IconNotebook):
 
         if page is not None:
             page.shared_file_list_progress(position, total)
+
+    def shared_file_list_save_failed(self, username, file_path, error):
+
+        page = self.pages.get(username)
+
+        if page is not None:
+            page.shared_file_list_save_failed(file_path, error)
+
+    def shared_file_list_saved(self, username, file_path):
+
+        page = self.pages.get(username)
+
+        if page is not None:
+            page.shared_file_list_saved(file_path)
 
     def shared_file_list(self, msg):
 
@@ -215,6 +230,9 @@ class UserBrowse:
             self.refresh_button,
             self.retry_button,
             self.save_button,
+            self.save_icon,
+            self.save_spinner,
+            self.save_success_icon,
             self.search_button,
             self.search_entry,
             self.search_entry_revealer,
@@ -228,6 +246,7 @@ class UserBrowse:
         self.refreshing = False
         self.local_permission_level = None
         self.queued_path = None
+        self.save_button_timer_id = None
 
         self.active_folder_path = None
         self.selected_files = {}
@@ -435,6 +454,10 @@ class UserBrowse:
 
     def destroy(self):
 
+        if self.save_button_timer_id is not None:
+            GLib.Source.remove(self.save_button_timer_id)
+            self.save_button_timer_id = None
+
         for menu in self.popup_menus:
             menu.destroy()
 
@@ -503,8 +526,8 @@ class UserBrowse:
             skip_folder = (query and query not in folder_path.lower())
 
             if skip_folder:
-                for file_info in files:
-                    if query in file_info[1].lower():
+                for file_data in files:
+                    if query in file_data.path.lower():
                         skip_folder = False
 
             if skip_folder:
@@ -573,7 +596,7 @@ class UserBrowse:
 
     def shared_file_list(self, msg):
 
-        is_empty = (not msg.list and not msg.private_list)
+        is_empty = (not msg.public_folders and not msg.private_folders)
         self.local_permission_level = msg.permission_level
 
         self.rebuild_model()
@@ -590,16 +613,23 @@ class UserBrowse:
 
         self.set_finished()
 
-    def shared_file_list_failed(self, is_offline=False):
+    def shared_file_list_failed(self, is_offline=False, disk_error=None):
 
-        if is_offline:
+        retry_enabled = True
+
+        if disk_error is not None:
+            error_message = _("Failed to load shares from disk: %(error)s") % {"error": disk_error}
+            retry_enabled = False
+
+        elif is_offline:
             error_message = _("Cannot request information from the user, since they are offline")
+
         else:
             error_message = _("Cannot request information from the user, possibly due to "
                               "a closed listening port or temporary connectivity issue")
 
         self.info_bar.show_error_message(error_message)
-        self.retry_button.set_visible(True)
+        self.retry_button.set_visible(retry_enabled)
         self.set_finished()
 
     def pulse_progress(self, repeat=True):
@@ -641,6 +671,32 @@ class UserBrowse:
 
         self.refresh_button.set_sensitive(False)
         self.save_button.set_sensitive(False)
+
+    def shared_file_list_save_failed(self, _file_path, _error):
+
+        stack = self.save_icon.get_parent()
+        stack.set_visible_child(self.save_icon)
+
+        self.save_spinner.stop()
+
+    def shared_file_list_saved(self, _file_path):
+
+        stack = self.save_success_icon.get_parent()
+        stack.set_visible_child(self.save_success_icon)
+
+        self.save_spinner.stop()
+
+        def reset_button():
+
+            self.save_button_timer_id = None
+
+            stack = self.save_icon.get_parent()
+            stack.set_visible_child(self.save_icon)
+
+        if self.save_button_timer_id is not None:
+            GLib.Source.remove(self.save_button_timer_id)
+
+        self.save_button_timer_id = GLib.timeout_add(2000, reset_button)
 
     def set_finishing(self):
 
@@ -761,9 +817,12 @@ class UserBrowse:
         # Temporarily disable sorting for increased performance
         self.file_list_view.freeze()
 
-        for _code, basename, size, _file_extension, file_attributes, *_unused in reversed(files):
+        for file_data in reversed(files):
+            basename = file_data.path
+            size = file_data.size
+            file_attributes = file_data.attributes
             h_size = human_size(size, config.sections["ui"]["file_size_unit"])
-            h_quality, bitrate, h_length, length = FileListMessage.parse_audio_quality_length(size, file_attributes)
+            h_quality, bitrate, h_length, length = file_attributes.parse_quality_length(size)
 
             self.file_list_view.add_row([
                 get_file_type_icon_name(basename),
@@ -945,10 +1004,17 @@ class UserBrowse:
             for folder_path, files in core.userbrowse.iter_matching_folders(
                 selected_folder_path, browsed_user=core.userbrowse.users[self.username], recurse=True
             ):
-                for _code, basename, file_size, _file_extension, file_attributes, *_unused in files:
-                    file_path = "\\".join([folder_path, basename])
+                for file_data in files:
+                    file_path = "\\".join([folder_path, file_data.path])
 
-                    data.append((self.username, file_path, file_size, file_attributes, selected, selected_folder_path))
+                    data.append((
+                        self.username,
+                        file_path,
+                        file_data.size,
+                        file_data.attributes,
+                        selected,
+                        selected_folder_path
+                    ))
 
             prev_folder_path = selected_folder_path
 
@@ -1109,8 +1175,8 @@ class UserBrowse:
 
         # Always include bitrate in tooltip
         size = treeview.get_row_value(iterator, "size_data")
-        h_quality, _bitrate, _h_length, _length = FileListMessage.parse_audio_quality_length(
-            size, file_attributes, always_show_bitrate=True)
+        h_quality, _bitrate, _h_length, _length = file_attributes.parse_quality_length(
+            size, always_show_bitrate=True)
 
         return h_quality
 
@@ -1153,10 +1219,8 @@ class UserBrowse:
                 return
 
         for file_data in files:
-            _code, basename, *_unused = file_data
-
             # Find the wanted file
-            if self.selected_files and basename not in self.selected_files:
+            if self.selected_files and file_data.path not in self.selected_files:
                 continue
 
             core.userbrowse.download_file(
@@ -1197,8 +1261,8 @@ class UserBrowse:
 
         core.userbrowse.send_upload_attempt_notification(username)
 
-        for basename, size in self.selected_files.items():
-            core.userbrowse.upload_file(username, folder_path, (None, basename, size))
+        for basename in self.selected_files:
+            core.userbrowse.upload_file(username, folder_path, basename)
 
     def on_upload_files(self, *_args):
 
@@ -1234,7 +1298,7 @@ class UserBrowse:
         speed = 0
 
         if watched_user is not None:
-            speed = watched_user.upload_speed or 0
+            speed = watched_user.stats.upload_speed or 0
 
         if all_files:
             prev_folder_path = None
@@ -1250,8 +1314,10 @@ class UserBrowse:
                     selected_folder_path, browsed_user=core.userbrowse.users[self.username], recurse=True
                 ):
                     for file_data in files:
-                        _code, basename, file_size, _file_extension, file_attributes, *_unused = file_data
+                        basename = file_data.path
                         file_path = "\\".join([folder_path, basename])
+                        file_size = file_data.size
+                        file_attributes = file_data.attributes
                         selected_size += file_size
 
                         if file_attributes.length:
@@ -1491,6 +1557,16 @@ class UserBrowse:
             self.find_search_matches()
 
     def on_save(self, *_args):
+
+        if self.save_button_timer_id is not None:
+            GLib.Source.remove(self.save_button_timer_id)
+            self.save_button_timer_id = None
+
+        self.save_spinner.start()
+
+        stack = self.save_spinner.get_parent()
+        stack.set_visible_child(self.save_spinner)
+
         core.userbrowse.save_shares_list_to_disk(self.username)
 
     def on_refresh(self, *_args):

@@ -9,32 +9,39 @@
 # SPDX-FileCopyrightText: 2001-2003 Alexander Kanavin
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from __future__ import annotations
+
 import json
 import os
 import time
 
 from ast import literal_eval
 from collections import defaultdict
-from dataclasses import dataclass
-from dataclasses import field
-from io import BufferedRandom
-from os.path import normpath
+from dataclasses import dataclass, field
+from enum import StrEnum
 from socket import socket
+from typing import BinaryIO
 
 from pynicotine.config import config
 from pynicotine.core import core
 from pynicotine.events import events
 from pynicotine.logfacility import log
-from pynicotine.slskmessages import CloseConnection
-from pynicotine.slskmessages import FileAttribute
-from pynicotine.slskmessages import FileAttributes
-from pynicotine.slskmessages import UploadDenied
-from pynicotine.utils import encode_path
-from pynicotine.utils import load_file
-from pynicotine.utils import write_file_and_backup
+from pynicotine.slskmessages import (
+    CloseConnection,
+    FileAttribute,
+    FileAttributes,
+    Login,
+    ServerDisconnect,
+    UploadDenied
+)
+from pynicotine.utils import (
+    encode_path,
+    load_file,
+    write_file_and_backup
+)
 
 
-class TransferStatus:
+class TransferStatus(StrEnum):
     QUEUED = "Queued"
     QUEUED_PRIORITIZED = "Queued (prioritized)"
     QUEUED_PRIVILEGED = "Queued (privileged)"
@@ -62,7 +69,7 @@ class Transfer:
     current_byte_offset: int | None = None
 
     sock: socket | None = None
-    file_handle: BufferedRandom | None = None
+    file_handle: BinaryIO | None = None
     token: int | None = None
     queue_position: int = 0
     request_timer_id: int | None = None
@@ -87,10 +94,10 @@ class Transfers:
                  "_allow_saving_transfers", "_online_users", "_user_queue_limits",
                  "_user_queue_sizes")
 
-    def __init__(self, name):
+    def __init__(self, name: str):
 
-        self.transfers = {}
-        self.queued_transfers = {}
+        self.transfers: dict[str, Transfer] = {}
+        self.queued_transfers: dict[Transfer, None] = {}
         self.queued_users = defaultdict(dict)
         self.active_users = defaultdict(dict)
         self.failed_users = defaultdict(dict)
@@ -111,7 +118,7 @@ class Transfers:
         ):
             events.connect(event_name, callback)
 
-    def _start(self):
+    def _start(self) -> None:
 
         self._load_transfers()
         self._allow_saving_transfers = True
@@ -121,7 +128,7 @@ class Transfers:
 
         self.update_transfer_limits()
 
-    def _quit(self):
+    def _quit(self) -> None:
 
         self._save_transfers()
         self._allow_saving_transfers = False
@@ -129,7 +136,7 @@ class Transfers:
         self.transfers.clear()
         self.failed_users.clear()
 
-    def _server_login(self, msg):
+    def _server_login(self, msg: Login) -> None:
 
         if not msg.success:
             return
@@ -140,7 +147,7 @@ class Transfers:
 
         self.update_transfer_limits()
 
-    def _server_disconnect(self, _msg):
+    def _server_disconnect(self, _msg: ServerDisconnect) -> None:
 
         for users in (self.queued_users, self.active_users, self.failed_users):
             for transfers in users.copy().values():
@@ -159,7 +166,7 @@ class Transfers:
     # Load Transfers #
 
     @staticmethod
-    def _load_transfers_file(transfers_file):
+    def _load_transfers_file(transfers_file: str):
         """Loads a file of transfers in json format."""
 
         transfers_file = encode_path(transfers_file)
@@ -171,7 +178,7 @@ class Transfers:
             return json.load(handle)
 
     @staticmethod
-    def _load_legacy_transfers_file(transfers_file):
+    def _load_legacy_transfers_file(transfers_file: str):
         """Loads a download queue file in pickle format (legacy)"""
 
         transfers_file = encode_path(transfers_file)
@@ -186,7 +193,7 @@ class Transfers:
     def _load_transfers(self):
         raise NotImplementedError
 
-    def _load_file_attributes(self, num_attributes, transfer_row):
+    def _load_file_attributes(self, num_attributes: int, transfer_row) -> FileAttributes:
 
         if num_attributes < 7:
             return FileAttributes()
@@ -250,7 +257,7 @@ class Transfers:
 
         return file_attributes
 
-    def _get_stored_transfers(self, transfers_file_path, load_func, load_only_finished=False):
+    def _get_stored_transfers(self, transfers_file_path: str, load_func, load_only_finished: bool = False):
 
         transfer_rows = load_file(transfers_file_path, load_func)
 
@@ -285,7 +292,7 @@ class Transfers:
             if folder_path:
                 # Normalize and cache path
                 if folder_path not in normalized_paths:
-                    folder_path = normalized_paths[folder_path] = normpath(folder_path)
+                    folder_path = normalized_paths[folder_path] = os.path.normpath(folder_path)
                 else:
                     folder_path = normalized_paths[folder_path]
 
@@ -333,15 +340,20 @@ class Transfers:
 
             yield (
                 Transfer(
-                    username, virtual_path, folder_path, size, file_attributes, status,
-                    current_byte_offset
+                    username=username,
+                    virtual_path=virtual_path,
+                    folder_path=folder_path,
+                    size=size,
+                    file_attributes=file_attributes,
+                    status=status,
+                    current_byte_offset=current_byte_offset
                 )
             )
 
     # File Actions #
 
     @staticmethod
-    def _close_file(transfer):
+    def _close_file(transfer: Transfer) -> None:
 
         file_handle = transfer.file_handle
         transfer.file_handle = None
@@ -358,7 +370,7 @@ class Transfers:
 
     # User Actions #
 
-    def _unwatch_stale_user(self, username):
+    def _unwatch_stale_user(self, username: str) -> None:
         """Unwatches a user when status updates are no longer required, i.e.
         no transfers remain, or all remaining transfers are
         finished/filtered/paused.
@@ -378,15 +390,15 @@ class Transfers:
 
     # Events #
 
-    def _transfer_timeout(self, transfer):
+    def _transfer_timeout(self, transfer: Transfer) -> None:
         self._abort_transfer(transfer, status=TransferStatus.CONNECTION_TIMEOUT)
 
     # Transfer Actions #
 
-    def _append_transfer(self, transfer):
+    def _append_transfer(self, transfer: Transfer) -> None:
         self.transfers[transfer.username + transfer.virtual_path] = transfer
 
-    def _abort_transfer(self, transfer, status=None, denied_message=None):
+    def _abort_transfer(self, transfer: Transfer, status=None, denied_message=None) -> None:
 
         username = transfer.username
         virtual_path = transfer.virtual_path
@@ -405,8 +417,10 @@ class Transfers:
             self._close_file(transfer)
 
         elif denied_message and virtual_path in self.queued_users.get(username, {}):
-            core.send_message_to_peer(
-                username, UploadDenied(virtual_path, denied_message))
+            core.send_message_to_peer(username, UploadDenied(
+                file_path=virtual_path,
+                reason=denied_message
+            ))
 
         self._deactivate_transfer(transfer)
         self._dequeue_transfer(transfer)
@@ -421,10 +435,12 @@ class Transfers:
         # Only attempt to unwatch user after the transfer status is fully set
         self._unwatch_stale_user(username)
 
-    def _update_transfer(self, transfer):
+    def _update_transfer(self, transfer: Transfer) -> None:
         raise NotImplementedError
 
-    def _update_transfer_progress(self, transfer, sock, stat_id, current_byte_offset=None, speed=None):
+    def _update_transfer_progress(
+        self, transfer: Transfer, sock: socket, stat_id: StatType, current_byte_offset=None, speed=None
+    ) -> bool:
 
         error = None
 
@@ -478,7 +494,7 @@ class Transfers:
 
         return True
 
-    def _finish_transfer(self, transfer):
+    def _finish_transfer(self, transfer: Transfer) -> None:
 
         self._deactivate_transfer(transfer)
         self._close_file(transfer)
@@ -489,7 +505,7 @@ class Transfers:
         transfer.last_byte_offset = None
         transfer.retry_attempt = False
 
-    def _auto_clear_transfer(self, transfer):
+    def _auto_clear_transfer(self, transfer: Transfer) -> bool:
 
         if config.sections["transfers"][f"autoclear_{self._name}"]:
             self._clear_transfer(transfer)
@@ -497,11 +513,11 @@ class Transfers:
 
         return False
 
-    def _clear_transfer(self, transfer, denied_message=None):
+    def _clear_transfer(self, transfer: Transfer, denied_message=None) -> None:
         self._abort_transfer(transfer, denied_message=denied_message)
         del self.transfers[transfer.username + transfer.virtual_path]
 
-    def _enqueue_transfer(self, transfer):
+    def _enqueue_transfer(self, transfer: Transfer) -> bool:
 
         core.users.watch_user(transfer.username, context=self._name)
 
@@ -513,11 +529,11 @@ class Transfers:
 
         return True
 
-    def _enqueue_limited_transfers(self, username):
+    def _enqueue_limited_transfers(self, username: str) -> None:
         # Optional method
         pass
 
-    def _dequeue_transfer(self, transfer):
+    def _dequeue_transfer(self, transfer: Transfer) -> bool:
 
         username = transfer.username
         virtual_path = transfer.virtual_path
@@ -541,7 +557,7 @@ class Transfers:
         transfer.queue_position = 0
         return True
 
-    def _activate_transfer(self, transfer, token):
+    def _activate_transfer(self, transfer: Transfer, token: int) -> None:
 
         core.users.watch_user(transfer.username, context=self._name)
 
@@ -562,7 +578,7 @@ class Transfers:
 
         self.active_users[transfer.username][token] = transfer
 
-    def _deactivate_transfer(self, transfer):
+    def _deactivate_transfer(self, transfer: Transfer) -> bool:
 
         username = transfer.username
         token = transfer.token
@@ -588,10 +604,10 @@ class Transfers:
 
         return True
 
-    def _fail_transfer(self, transfer):
+    def _fail_transfer(self, transfer: Transfer) -> None:
         self.failed_users[transfer.username][transfer.virtual_path] = transfer
 
-    def _unfail_transfer(self, transfer):
+    def _unfail_transfer(self, transfer: Transfer) -> bool:
 
         username = transfer.username
         virtual_path = transfer.virtual_path
@@ -616,11 +632,11 @@ class Transfers:
                 transfer.current_byte_offset, transfer.file_attributes
             ]
 
-    def _save_transfers_callback(self, file_handle):
+    def _save_transfers_callback(self, file_handle) -> None:
 
         # Dump every transfer to the file individually to avoid large memory usage
         json_encoder = json.JSONEncoder(
-            check_circular=False, ensure_ascii=False, default=lambda attributes: attributes.as_dict()
+            check_circular=False, ensure_ascii=False, default=lambda attributes: attributes.serialize()
         )
         is_first_item = True
 
@@ -636,7 +652,7 @@ class Transfers:
 
         file_handle.write("]")
 
-    def _save_transfers(self):
+    def _save_transfers(self) -> None:
         """Save list of transfers."""
 
         if not self._allow_saving_transfers:
@@ -647,12 +663,21 @@ class Transfers:
         write_file_and_backup(self.transfers_file_path, self._save_transfers_callback)
 
 
+class StatType(StrEnum):
+    STARTED_DOWNLOADS = "started_downloads"
+    STARTED_UPLOADS = "started_uploads"
+    COMPLETED_DOWNLOADS = "completed_downloads"
+    COMPLETED_UPLOADS = "completed_uploads"
+    DOWNLOADED_SIZE = "downloaded_size"
+    UPLOADED_SIZE = "uploaded_size"
+
+
 class Statistics:
     __slots__ = ("session_stats",)
 
     def __init__(self):
 
-        self.session_stats = {}
+        self.session_stats: dict[StatType, int] = {}
 
         for event_name, callback in (
             ("quit", self._quit),
@@ -660,7 +685,7 @@ class Statistics:
         ):
             events.connect(event_name, callback)
 
-    def _start(self):
+    def _start(self) -> None:
 
         # Only populate total since date on first run
         if (not config.sections["statistics"]["since_timestamp"]
@@ -670,28 +695,28 @@ class Statistics:
         for stat_id in config.defaults["statistics"]:
             self.session_stats[stat_id] = 0 if stat_id != "since_timestamp" else int(time.time())
 
-    def _quit(self):
+    def _quit(self) -> None:
         self.session_stats.clear()
 
-    def append_stat_value(self, stat_id, stat_value):
+    def append_stat_value(self, stat_id: StatType, stat_value: int) -> None:
 
         self.session_stats[stat_id] += stat_value
         config.sections["statistics"][stat_id] += stat_value
 
         self._update_stat(stat_id)
 
-    def _update_stat(self, stat_id):
+    def _update_stat(self, stat_id: StatType) -> None:
 
         session_stat_value = self.session_stats[stat_id]
         total_stat_value = config.sections["statistics"][stat_id]
 
         events.emit("update-stat", stat_id, session_stat_value, total_stat_value)
 
-    def update_stats(self):
+    def update_stats(self) -> None:
         for stat_id in self.session_stats:
             self._update_stat(stat_id)
 
-    def reset_stats(self):
+    def reset_stats(self) -> None:
 
         for stat_id in config.defaults["statistics"]:
             stat_value = 0 if stat_id != "since_timestamp" else int(time.time())
