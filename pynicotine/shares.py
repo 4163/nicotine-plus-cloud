@@ -584,7 +584,9 @@ class Scanner:
 
     def scan_gdrive_folder(self, shared_folder_paths, virtual_share_name: str) -> None:
         """Build shares from local SQLite Google Drive metadata database."""
-        from pynicotine.gdrive import GoogleDriveIndexer, get_default_auth, get_gdrive_db_path
+        from pynicotine.gdrive import (
+            GoogleDriveIndexer, extract_gdrive_folder_id, get_default_auth, get_gdrive_db_path
+        )
 
         db_path = get_gdrive_db_path()
         if not db_path and (self.rebuild or self.rescan):
@@ -606,7 +608,7 @@ class Scanner:
                     auth = get_default_auth(self.gdrive_key_path or None)
                     self._gdrive_indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True)
                 for folder_path in folder_paths:
-                    folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+                    folder_id = extract_gdrive_folder_id(folder_path)
                     if self.rebuild:
                         self._gdrive_indexer.index_folder(folder_id, virtual_share_name)
                     else:
@@ -1221,10 +1223,12 @@ class Shares:
                     shares.remove((virtual_name, folder_path))
                     if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
                         try:
-                            from pynicotine.gdrive import GoogleDriveIndexer, get_gdrive_db_path
+                            from pynicotine.gdrive import (
+                                GoogleDriveIndexer, extract_gdrive_folder_id, get_gdrive_db_path
+                            )
                             db_path = get_gdrive_db_path()
                             if db_path:
-                                fid = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+                                fid = extract_gdrive_folder_id(folder_path)
                                 GoogleDriveIndexer(db_path).remove_folder_index(fid)
                             Shares.get_gdrive_file_id.cache_clear()
                         except Exception:
@@ -1300,13 +1304,13 @@ class Shares:
     # Scanning #
 
     def _sync_gdrive_shares_worker(self) -> None:
-        from pynicotine.gdrive import GoogleDriveIndexer, get_gdrive_db_path
+        from pynicotine.gdrive import GoogleDriveIndexer, extract_gdrive_folder_id, get_gdrive_db_path
         db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
         share_groups = self.get_shared_folders()
         for shares in share_groups:
             for virtual_name, folder_path, *_unused in shares:
                 if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
-                    folder_id = folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+                    folder_id = extract_gdrive_folder_id(folder_path)
                     try:
                         indexer = GoogleDriveIndexer(db_path)
                         new_files = indexer.sync_recent_changes(folder_id, virtual_name)

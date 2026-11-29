@@ -56,6 +56,11 @@ def get_gdrive_db_path() -> Path | None:
     return None
 
 
+def extract_gdrive_folder_id(folder_path: str) -> str:
+    """Extracts the Google Drive folder ID from a gdrive:// virtual path."""
+    return folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+
+
 class GoogleDriveAuth:
     """Manages Google Drive authentication and token refresh."""
 
@@ -440,10 +445,6 @@ class GoogleDriveIndexer:
                 if self._session is not None:
                     resp = self._session.get(url, headers=headers, timeout=15.0)
                     if resp.status_code >= 400:
-                        if resp.status_code < 500 and resp.status_code != 429:
-                            raise urllib.error.HTTPError(
-                                url, resp.status_code, resp.reason or "", resp.headers, None
-                            )
                         raise urllib.error.HTTPError(
                             url, resp.status_code, resp.reason or "", resp.headers, None
                         )
@@ -926,13 +927,27 @@ class GoogleDriveIndexer:
             page_token = data.get("nextPageToken")
 
         if changed_folders:
+            fetched_folders: set[str] = set()
             with sqlite3.connect(str(self.db_path)) as conn:
+                def _has_rows(fid: str) -> bool:
+                    return conn.execute(
+                        "SELECT 1 FROM files WHERE folder_id = ? LIMIT 1", (fid,)
+                    ).fetchone() is not None
+
                 for cfid in changed_folders:
-                    has_rows = conn.execute(
-                        "SELECT 1 FROM files WHERE folder_id = ? LIMIT 1", (cfid,)
-                    ).fetchone()
-                    if not has_rows:
-                        upsert_rows.extend(self._fetch_folder_files(cfid, folder_paths, root_folder_id, headers))
+                    if cfid in fetched_folders or _has_rows(cfid):
+                        continue
+                    prefix = f"{folder_paths[cfid]}\\"
+                    targets = [cfid] + [
+                        dfid for dfid, dvpath in folder_paths.items()
+                        if dfid not in fetched_folders and dvpath.startswith(prefix) and not _has_rows(dfid)
+                    ]
+                    for target_fid in targets:
+                        if target_fid not in fetched_folders:
+                            fetched_folders.add(target_fid)
+                            upsert_rows.extend(
+                                self._fetch_folder_files(target_fid, folder_paths, root_folder_id, headers)
+                            )
 
         iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
         changed_count = len(upsert_rows)
