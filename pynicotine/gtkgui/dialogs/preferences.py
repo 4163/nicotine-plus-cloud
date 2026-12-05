@@ -3091,15 +3091,6 @@ class UrlHandlersPage:
             )
         )
 
-        self.options = {
-            "urls": {
-                "protocols": None
-            },
-            "ui": {
-                "filemanager": self.file_manager_combobox
-            }
-        }
-
         self.default_protocols = [
             "http://",
             "https://",
@@ -3156,6 +3147,15 @@ class UrlHandlersPage:
             ("#" + _("Remove"), self.on_remove_handler)
         )
 
+        self.options = {
+            "urls": {
+                "protocols": self.protocol_list_view
+            },
+            "ui": {
+                "filemanager": self.file_manager_combobox
+            }
+        }
+
     def destroy(self):
 
         self.protocol_popup_menu.destroy()
@@ -3167,17 +3167,11 @@ class UrlHandlersPage:
     def set_settings(self):
 
         self.protocol_list_view.clear()
-        self.protocol_list_view.freeze()
         self.protocols.clear()
 
         self.application.preferences.set_widgets_data(self.options)
 
         self.protocols = config.sections["urls"]["protocols"].copy()
-
-        for protocol, command in self.protocols.items():
-            self.protocol_list_view.add_row([str(protocol), str(command)], select_row=False)
-
-        self.protocol_list_view.unfreeze()
 
     def get_settings(self):
 
@@ -3192,7 +3186,7 @@ class UrlHandlersPage:
 
     def on_add_handler_response(self, dialog, _response_id, _data):
 
-        protocol = dialog.get_entry_value().strip()
+        protocol = dialog.get_entry_value().strip().lower()
         command = dialog.get_second_entry_value().strip()
 
         if not protocol or not command:

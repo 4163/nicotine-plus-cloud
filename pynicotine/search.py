@@ -223,12 +223,14 @@ class Search:
     @staticmethod
     def add_allowed_token(token: int) -> None:
         """Allow parsing search result messages for a search ID."""
-        core.send_message_to_network_thread(AddAllowedResponse(FileSearchResponse, token))
+        core.send_message_to_network_thread(
+            AddAllowedResponse(msg_class=FileSearchResponse, response_id=token))
 
     @staticmethod
     def remove_allowed_token(token: int) -> None:
         """Disallow parsing search result messages for a search ID."""
-        core.send_message_to_network_thread(RemoveAllowedResponse(FileSearchResponse, token))
+        core.send_message_to_network_thread(
+            RemoveAllowedResponse(msg_class=FileSearchResponse, response_id=token))
 
     def do_search(
         self, search_term: str, mode: SearchMode, room: str | None = None, users: list[str] | None = None,
@@ -649,10 +651,6 @@ class Search:
 
     def _file_search_response(self, msg: FileSearchResponse) -> None:
         """Peer code 9."""
-
-        if msg.is_rejected:
-            # Response was rejected
-            raise StopEventPropagation()
 
         search = self.searches.get(msg.token)
         username = msg.username

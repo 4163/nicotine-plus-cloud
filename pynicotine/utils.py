@@ -543,8 +543,10 @@ def _open_path(path: str | None, is_folder: bool = False, create_folder: bool = 
         from pynicotine.config import config
 
         path = os.path.abspath(path)
+        basename = os.path.basename(path)
         path_encoded = encode_path(path)
-        _path, separator, extension = path.rpartition(".")
+        _basename_no_extension, separator, extension = basename.rpartition(".")
+        extension = extension.lower()
         protocol_command = None
         protocol_handlers = config.sections["urls"]["protocols"]
         file_manager_command = config.sections["ui"]["filemanager"]
@@ -630,7 +632,7 @@ def open_uri(uri: str) -> bool:
             uri = "http://" + uri
 
         # Situation 1, user defined a way of handling the protocol
-        protocol = uri[:uri.find(":")]
+        protocol = uri[:uri.find(":")].lower()
 
         if not protocol.startswith(".") and protocol not in {"audio", "image", "video", "document", "text", "archive"}:
             protocol_handlers = config.sections["urls"]["protocols"]
@@ -759,14 +761,15 @@ def debug(*args: object) -> None:
 def strace(function: Callable[P, T]) -> Callable[P, T]:
     """Decorator for debugging."""
 
-    from itertools import chain
     from pynicotine.logfacility import log
 
     def newfunc(*args: P.args, **kwargs: P.kwargs) -> T:
         name = function.__name__
-        log.add(f"{name}({', '.join(repr(x) for x in chain(args, list(kwargs.values())))})")
+        arguments = ', '.join(repr(x) for x in (*args, *kwargs.values()))
+
+        log.add(f"{name}({arguments})")
         retvalue = function(*args, **kwargs)
-        log.add(f"{name}({', '.join(repr(x) for x in chain(args, list(kwargs.values())))}): {retvalue!r}")
+        log.add(f"{name}({arguments}): {retvalue!r}")
         return retvalue
 
     return newfunc
