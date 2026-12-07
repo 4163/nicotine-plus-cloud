@@ -27,8 +27,6 @@ This constraint applies to the pipeline run itself. It does not forbid editing t
 
 ## Commit message formatting
 
-Follow established Nicotine+ repository conventions:
-
 - **Header format.** Prefix with the specific module name or subsystem when changes are localized, followed by a colon and a space. For example, `shares.py: add sqlite metadata cache`, `uploads.py: handle empty paths without crashing`, or `slskproto.py: remove redundant transfer counters`. For broader components, use subsystem names such as `GUI: ...`, `CI: ...`, or `Docs: ...`. Omit the prefix and write a direct imperative summary only when changes span multiple disparate subsystems.
 - **Header mood and casing.** Use imperative present tense such as `add`, `fix`, `remove`, `replace`, `rework`, or `handle`, not past tense like `added` or `fixed`. Start with a lowercase character after the module prefix colon. Keep the header concise, under 65 characters.
 - **Body.** Explain the rationale and context. Focus on why the change was made and what problem it solves. Plain paragraphs work best. Use hyphen bullets only when listing distinct crash symptoms, multiple specific points, or related pull request references. Wrap body text around 72 characters.
