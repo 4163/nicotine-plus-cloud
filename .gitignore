@@ -26,12 +26,25 @@ pynicotine/tests/**/*.wav
 
 # Ignore venv files
 venv/*
+
+# Ignore local credentials, test configs, and metadata cache
 .env
 .env.*
 .env/
+credentials/*
+!credentials/.gitkeep
+*.pem
+*.key
+*.p12
+*secret*.json
+*oauth*.json
+*credential*.json
+*service_account*.json
 credentials.json
 service_account.json
-*service_account*.json
+token*.json
+/*.json
+tools/tests.json
 gdrive_metadata.db*
 
 # Ignore packaging directories and files

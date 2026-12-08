@@ -1,0 +1,9 @@
+{
+  "key_path": "credentials/service_account.json",
+  "db_path": "gdrive_metadata.db",
+  "folder_id": "YOUR_GOOGLE_DRIVE_FOLDER_ID",
+  "virtual_name": "Cloud Test",
+  "virtual_path": "Cloud Test\\Subfolder\\sample.flac",
+  "perf_file_id": "",
+  "perf_ext": ".flac"
+}
