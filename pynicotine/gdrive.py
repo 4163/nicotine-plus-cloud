@@ -10,6 +10,7 @@ local disk storage, and SQLite-backed metadata caching for remote shares.
 from __future__ import annotations
 
 import collections
+import contextlib
 import json
 import os
 import queue
@@ -61,16 +62,52 @@ def extract_gdrive_folder_id(folder_path: str) -> str:
     return folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
 
 
-class GoogleDriveAuth:
-    """Manages Google Drive authentication and token refresh."""
+def _find_local_credential_key() -> Path | None:
+    """Finds a local credential JSON file in credentials/ or repository root."""
+    repo_root = Path(__file__).resolve().parent.parent
+    search_bases = dict.fromkeys((Path.cwd().resolve(), repo_root))
 
-    __slots__ = ("key_path", "credentials", "access_token", "token_expiry", "_lock")
+    for base in search_bases:
+        cred_dir = base / "credentials"
+        if cred_dir.is_dir():
+            preferred = cred_dir / "service_account.json"
+            if preferred.is_file():
+                return preferred
+            for json_file in sorted(cred_dir.glob("*.json")):
+                if json_file.is_file():
+                    return json_file
+
+    for base in search_bases:
+        legacy_key = base / "service_account.json"
+        if legacy_key.is_file():
+            return legacy_key
+
+    return None
+
+
+@contextlib.contextmanager
+def open_gdrive_db(db_path: str | Path) -> Iterator[sqlite3.Connection]:
+    """Opens a Google Drive SQLite connection with transaction handling and deterministic close."""
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn, conn:
+        yield conn
+
+
+class GoogleDriveAuth:
+    """Manages Google Drive authentication and token refresh.
+
+    Supports service account JSON files (configured path, GOOGLE_APPLICATION_CREDENTIALS,
+    Nicotine+ data folder, or repository root) and an optional static GDRIVE_TOKEN
+    environment override for short-lived testing without refresh.
+    """
+
+    __slots__ = ("key_path", "credentials", "access_token", "token_expiry", "_lock", "_missing_google_auth")
 
     def __init__(self, key_path: str | Path | None = None, token: str | None = None) -> None:
         self.access_token: str | None = token
         self.token_expiry: float = (time.time() + 86400 * 365) if token else 0.0
         self.credentials: Any = None
         self._lock = threading.Lock()
+        self._missing_google_auth = False
 
         # Check environment variable for token if none provided
         if not self.access_token:
@@ -108,24 +145,21 @@ class GoogleDriveAuth:
 
         if key_path is None and not self.access_token:
             # 4. Local repository credentials
-            for candidate in (
-                Path("service_account.json"),
-                Path(__file__).resolve().parent.parent / "service_account.json",
-            ):
-                if candidate.exists():
-                    key_path = candidate
-                    break
+            key_path = _find_local_credential_key()
 
         self.key_path = Path(key_path).resolve() if key_path else None
 
-        if self.key_path and self.key_path.exists() and ServiceAccountCredentials:
-            try:
-                self.credentials = ServiceAccountCredentials.from_service_account_file(
-                    str(self.key_path),
-                    scopes=["https://www.googleapis.com/auth/drive.readonly"]
-                )
-            except Exception:
-                self.credentials = None
+        if self.key_path and self.key_path.exists():
+            if ServiceAccountCredentials is None:
+                self._missing_google_auth = True
+            else:
+                try:
+                    self.credentials = ServiceAccountCredentials.from_service_account_file(
+                        str(self.key_path),
+                        scopes=["https://www.googleapis.com/auth/drive.readonly"]
+                    )
+                except Exception:
+                    self.credentials = None
 
     def get_email(self) -> str | None:
         """Returns the service account email if configured."""
@@ -141,6 +175,8 @@ class GoogleDriveAuth:
                 return self.access_token
 
             if not self.credentials:
+                if self._missing_google_auth:
+                    raise RuntimeError("Google Drive authentication requires the 'google-auth' Python package.")
                 raise RuntimeError("Google Drive credentials not configured or key file missing.")
 
             request = google.auth.transport.requests.Request()
@@ -187,13 +223,12 @@ _default_auth_lock = threading.Lock()
 def get_default_auth(key_path: str | Path | None = None) -> GoogleDriveAuth:
     """Returns a shared GoogleDriveAuth instance, reusing cached tokens."""
     global _default_auth
+    valid_key = Path(key_path).resolve() if (key_path is not None and Path(key_path).exists()) else None
     with _default_auth_lock:
         if _default_auth is None:
-            _default_auth = GoogleDriveAuth(key_path)
-        elif key_path is not None:
-            resolved = Path(key_path).resolve()
-            if _default_auth.key_path != resolved:
-                _default_auth = GoogleDriveAuth(resolved)
+            _default_auth = GoogleDriveAuth(valid_key)
+        elif valid_key is not None and _default_auth.key_path != valid_key:
+            _default_auth = GoogleDriveAuth(valid_key)
         return _default_auth
 
 
@@ -480,7 +515,7 @@ class GoogleDriveIndexer:
     def _init_db(self) -> None:
         """Creates the metadata tables and indices if not present."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_gdrive_db(self.db_path) as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS files (
@@ -640,7 +675,7 @@ class GoogleDriveIndexer:
         page_token = None
         conflicts: list[str] = []
 
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_gdrive_db(self.db_path) as conn:
             while True:
                 if page_token:
                     file_params["pageToken"] = page_token
@@ -679,7 +714,7 @@ class GoogleDriveIndexer:
 
     def remove_folder_index(self, root_folder_id: str) -> None:
         """Removes all indexed files and sync state for a specific root folder."""
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_gdrive_db(self.db_path) as conn:
             conn.execute(
                 "DELETE FROM files WHERE root_folder_id = ? OR folder_id = ?",
                 (root_folder_id, root_folder_id)
@@ -816,7 +851,7 @@ class GoogleDriveIndexer:
                         total_size += row[4]
 
                 if batch_rows:
-                    with sqlite3.connect(str(self.db_path)) as conn:
+                    with open_gdrive_db(self.db_path) as conn:
                         conn.executemany(self._UPSERT_FILES_SQL, batch_rows)
                     total_indexed += len(batch_rows)
 
@@ -832,7 +867,7 @@ class GoogleDriveIndexer:
 
         # Prune files removed or moved out since the previous scan and record sync state
         iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_gdrive_db(self.db_path) as conn:
             self._prune_stale_rows(conn, root_folder_id, virtual_root_name, folder_paths, seen_ids)
             conn.executemany(
                 "INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)",
@@ -853,7 +888,7 @@ class GoogleDriveIndexer:
         sync_key = f"last_sync_{root_folder_id}"
         token_key = f"changes_token_{root_folder_id}"
 
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_gdrive_db(self.db_path) as conn:
             row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (token_key,)).fetchone()
             changes_token = row[0] if row else None
 
@@ -893,7 +928,7 @@ class GoogleDriveIndexer:
                 data = self._fetch_json(url, headers)
             except urllib.error.HTTPError as err:
                 if err.code == 410:
-                    with sqlite3.connect(str(self.db_path)) as conn:
+                    with open_gdrive_db(self.db_path) as conn:
                         conn.execute("DELETE FROM sync_state WHERE key = ?", (token_key,))
                     return self.index_folder(root_folder_id, virtual_root_name)
                 raise
@@ -928,7 +963,7 @@ class GoogleDriveIndexer:
 
         if changed_folders:
             fetched_folders: set[str] = set()
-            with sqlite3.connect(str(self.db_path)) as conn:
+            with open_gdrive_db(self.db_path) as conn:
                 def _has_rows(fid: str) -> bool:
                     return conn.execute(
                         "SELECT 1 FROM files WHERE folder_id = ? LIMIT 1", (fid,)
@@ -952,7 +987,7 @@ class GoogleDriveIndexer:
         iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
         changed_count = len(upsert_rows)
 
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with open_gdrive_db(self.db_path) as conn:
             if upsert_rows:
                 conn.executemany(self._UPSERT_FILES_SQL, upsert_rows)
             if delete_ids:

@@ -305,7 +305,7 @@ class GoogleDriveShareDialog(Dialog):
         email = self.auth.get_email()
         if email:
             clipboard.copy_text(email)
-            log.add(_("Copied Google Drive robot email to clipboard: %s"), (email,))
+            log.add(_("Copied Google Drive service account email to clipboard"))
 
     def refresh_shared_folders(self) -> None:
         """Fetches top-level shared folders from Google Drive API in a worker thread."""

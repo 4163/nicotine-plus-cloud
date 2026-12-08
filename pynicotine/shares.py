@@ -13,7 +13,6 @@ import multiprocessing
 import os
 import pickle
 import re
-import sqlite3
 import sys
 import time
 
@@ -584,7 +583,11 @@ class Scanner:
     def scan_gdrive_folder(self, shared_folder_paths, virtual_share_name: str) -> None:
         """Build shares from local SQLite Google Drive metadata database."""
         from pynicotine.gdrive import (
-            GoogleDriveIndexer, extract_gdrive_folder_id, get_default_auth, get_gdrive_db_path
+            GoogleDriveIndexer,
+            extract_gdrive_folder_id,
+            get_default_auth,
+            get_gdrive_db_path,
+            open_gdrive_db,
         )
 
         db_path = get_gdrive_db_path()
@@ -604,7 +607,12 @@ class Scanner:
                     )
                 )
                 if self._gdrive_indexer is None:
-                    auth = get_default_auth(self.gdrive_key_path or None)
+                    configured_key = (
+                        self.gdrive_key_path
+                        if (self.gdrive_key_path and os.path.exists(self.gdrive_key_path))
+                        else None
+                    )
+                    auth = get_default_auth(configured_key)
                     self._gdrive_indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True)
                 for folder_path in folder_paths:
                     folder_id = extract_gdrive_folder_id(folder_path)
@@ -620,7 +628,7 @@ class Scanner:
                     )
                 )
 
-        with sqlite3.connect(str(db_path)) as conn:
+        with open_gdrive_db(db_path) as conn:
             rows = conn.execute("""
                 SELECT file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime
                 FROM files
@@ -953,12 +961,12 @@ class Shares:
     @staticmethod
     @functools.lru_cache(maxsize=16384)
     def get_gdrive_file_id(virtual_path: str) -> str | None:
-        from pynicotine.gdrive import get_gdrive_db_path
+        from pynicotine.gdrive import get_gdrive_db_path, open_gdrive_db
         db_path = get_gdrive_db_path()
         if not db_path:
             return None
         try:
-            with sqlite3.connect(str(db_path)) as conn:
+            with open_gdrive_db(db_path) as conn:
                 row = conn.execute(
                     "SELECT file_id FROM files WHERE virtual_path = ? COLLATE NOCASE",
                     (virtual_path,)
