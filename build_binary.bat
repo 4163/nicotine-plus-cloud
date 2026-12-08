@@ -1,4 +1,6 @@
 @echo off
+@rem SPDX-FileCopyrightText: 2026 Nicotine+ Contributors
+@rem SPDX-License-Identifier: GPL-3.0-or-later
 setlocal
 cd /d "%~dp0"
 
@@ -24,4 +26,3 @@ if %ERRORLEVEL% neq 0 (
 
 echo.
 echo Successfully built Nicotine+.exe and nicotine.exe in root directory.
-

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Nicotine+ Contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 using System;
 using System.Diagnostics;
 using System.IO;

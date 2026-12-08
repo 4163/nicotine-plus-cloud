@@ -15,7 +15,7 @@ Avoid dynamic evaluations and allocations in hot paths. Cache aggressively. The 
 1. **Local SQLite metadata cache.** Peer search and browse lookups hit the local SQLite database (`gdrive_metadata.db`) in WAL mode (`PRAGMA journal_mode = WAL`) using the `idx_virtual_path` index (`COLLATE NOCASE`), keeping lookup latency under 1 ms with zero Google Drive API calls on peer traffic.
 2. **Bounded HTTP Range streaming.** `GoogleDriveStream` prefetches over HTTP `Range` requests into a 4 MB RAM queue (`MAX_BUFFER_CHUNKS = 16`) with backpressure, avoiding full-file downloads or temporary disk buffers.
 3. **Non-blocking seeks and teardown.** Never run blocking thread joins on `NetworkThread` during worker teardown or stream seeks. Use per-worker `threading.Event` cancellation tokens (`stop_event`) so abandoned workers exit cleanly in the background.
-4. **Incremental Drive synchronization.** `sync_recent_changes` queries only items modified, created, or trashed since `last_sync_iso` with `pageSize=1000` and strict `fields` projection. Reserve full folder rescans for explicit share rebuilds.
+4. **Incremental Drive synchronization.** `sync_recent_changes` polls the Google Drive `changes` API feed (`changes_token_*`) with `pageSize=1000` and strict `fields` projection, falling back to `index_folder` when no token exists or on HTTP 410. Reserve explicit full rescans for share rebuilds.
 5. **Shared OAuth token reuse.** Upload streams reuse `get_default_auth()` to share cached OAuth2 access tokens and refresh them only on expiry.
 
 ## Agent behavior
