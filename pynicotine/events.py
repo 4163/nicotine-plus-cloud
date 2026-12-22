@@ -33,6 +33,12 @@ EVENT_NAMES = {
     "cli-completions",
     "cli-prompt-finished",
 
+    # Plugins
+    "plugin-action-disabled",
+    "plugin-action-enabled",
+    "plugin-loaded",
+    "plugin-unloaded",
+
     # Users
     "admin-message",
     "change-password",
@@ -136,6 +142,7 @@ EVENT_NAMES = {
     "file-search-response",
     "remove-search",
     "remove-wish",
+    "rename-wish",
     "search-failed",
     "set-wishlist-interval",
     "show-search",

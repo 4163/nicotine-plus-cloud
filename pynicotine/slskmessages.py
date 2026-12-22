@@ -81,8 +81,7 @@ def increment_token(token: int) -> int:
 # Constants #
 
 
-class MessageType(StrEnum):
-    INTERNAL = "N"
+class SlskMessageType(StrEnum):
     INIT = "I"
     SERVER = "S"
     PEER = "P"
@@ -119,6 +118,21 @@ class UserStatus(IntEnum):
 class RoomType(IntEnum):
     PUBLIC = 0
     PRIVATE = 1
+
+
+class MessageType(StrEnum):
+    ACTION = "action"
+    REMOTE = "remove"
+    LOCAL = "local"
+    HILITE = "hilite"
+    COMMAND = "command"
+
+
+class MentionType(StrEnum):
+    NONE = "none"
+    SELF = "self"
+    KEYWORD = "keyword"
+    USERNAME = "username"
 
 
 class TransferDirection(IntEnum):
@@ -303,12 +317,11 @@ class ParentCandidate:
 
 @dataclass(slots=True, eq=False, repr=False)
 class InternalMessage:
-    TYPE: ClassVar[str] = MessageType.INTERNAL
     LOGGED: ClassVar[bool] = True
 
     def __repr__(self) -> str:
         attrs = {x.name: getattr(self, x.name) for x in fields(self) if x.repr}
-        return f"<{self.TYPE} - {type(self).__name__}> {attrs}"
+        return f"<N - {type(self).__name__}> {attrs}"
 
 
 @dataclass(slots=True, eq=False, repr=False)
@@ -753,7 +766,7 @@ def pack_file_info(fileinfo: FileInfo) -> bytearray:
 
 @dataclass(slots=True, eq=False, repr=False)
 class ServerMessage(SlskMessage):
-    TYPE = MessageType.SERVER
+    TYPE = SlskMessageType.SERVER
 
 
 @dataclass(slots=True, eq=False, repr=False)
@@ -1022,8 +1035,8 @@ class SayChatroom(ServerMessage):
     room_name: str
     message: str
     username: str = UNSET
-    message_type: str | None = None
-    mention_type: str | None = None
+    message_type: MessageType = MessageType.LOCAL
+    mention_type: MentionType = MentionType.NONE
     mention_keyword: str | None = None
 
     def pack(self) -> bytearray:
@@ -1226,8 +1239,8 @@ class MessageUser(ServerMessage):
     message_id: int | None = None
     timestamp: int | None = None
     is_new_message: bool = False
-    message_type: str | None = None
-    mention_type: str | None = None
+    message_type: MessageType = MessageType.LOCAL
+    mention_type: MentionType = MentionType.NONE
     mention_keyword: str | None = None
 
     def pack(self) -> bytearray:
@@ -3063,8 +3076,8 @@ class GlobalRoomMessage(ServerMessage):
     room_name: str
     username: str
     message: str
-    message_type: str | None = None
-    mention_type: str | None = None
+    message_type: MessageType = MessageType.REMOTE
+    mention_type: MentionType = MentionType.NONE
     mention_keyword: str | None = None
 
     @classmethod
@@ -3186,7 +3199,7 @@ class CantCreateRoom(ServerMessage):
 
 @dataclass(slots=True, eq=False, repr=False, kw_only=True)
 class PeerInitMessage(SlskMessage):
-    TYPE = MessageType.INIT
+    TYPE = SlskMessageType.INIT
 
     sock: socket | None = None
 
@@ -3256,7 +3269,7 @@ class PeerInit(PeerInitMessage):
 
 @dataclass(slots=True, eq=False, repr=False)
 class PeerMessage(SlskMessage):
-    TYPE = MessageType.PEER
+    TYPE = SlskMessageType.PEER
 
     username: str = field(init=False, default="")
     sock: socket | None = field(init=False, default=None)
@@ -3982,7 +3995,7 @@ class UnknownPeerMessage(PeerMessage):
 
 @dataclass(slots=True, eq=False, repr=False, kw_only=True)
 class FileMessage(SlskMessage):
-    TYPE = MessageType.FILE
+    TYPE = SlskMessageType.FILE
 
     sock: socket | None = None
     username: str = field(init=False, default="")
@@ -4052,7 +4065,7 @@ class FileOffset(FileMessage):
 
 @dataclass(slots=True, eq=False, repr=False)
 class DistribMessage(SlskMessage):
-    TYPE = MessageType.DISTRIBUTED
+    TYPE = SlskMessageType.DISTRIBUTED
 
     sock: socket | None = field(init=False, default=None)
     username: str = field(init=False, default="")
