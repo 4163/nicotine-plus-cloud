@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import queue
+import random
 import sqlite3
 import sys
 import threading
@@ -23,18 +24,161 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import AbstractSet, Any, Callable, Iterator, Sequence
 
 try:
     import requests
+    from requests.adapters import HTTPAdapter
 except ImportError:
     requests = None
+    HTTPAdapter = None
 
 try:
     import google.auth.transport.requests
     from google.oauth2.service_account import Credentials as ServiceAccountCredentials
 except ImportError:
     ServiceAccountCredentials = None
+
+
+class DriveCancelledError(Exception):
+    """Raised when a cancellable Google Drive operation is cancelled."""
+
+
+RETRYABLE_403_REASONS = frozenset({
+    "rateLimitExceeded",
+    "userRateLimitExceeded",
+    "sharingRateLimitExceeded",
+    "backendError",
+    "internalError",
+})
+DEFAULT_API_TIMEOUT = (10.0, 45.0)
+DEFAULT_STREAM_TIMEOUT = (10.0, 30.0)
+_thread_local = threading.local()
+
+
+def _get_thread_session() -> Any:
+    """Returns a thread-local pooled requests.Session, or None if requests is unavailable."""
+    if requests is None:
+        return None
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        if HTTPAdapter is not None:
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+        _thread_local.session = session
+    return session
+
+
+def _extract_drive_error_reason(payload: bytes | str | None) -> str | None:
+    """Extracts the Google Drive API error reason from a JSON error body."""
+    if not payload:
+        return None
+    try:
+        text = payload.decode("utf-8", "replace") if isinstance(payload, (bytes, bytearray)) else str(payload)
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    err_obj = data.get("error")
+    if not isinstance(err_obj, dict):
+        return None
+    errors = err_obj.get("errors")
+    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        reason = errors[0].get("reason")
+        if isinstance(reason, str) and reason:
+            return reason
+    status = err_obj.get("status")
+    return status if isinstance(status, str) and status else None
+
+
+def _attach_drive_error_reason(err: urllib.error.HTTPError, reason: str | None) -> urllib.error.HTTPError:
+    """Attaches a parsed Drive error reason onto an HTTPError without losing HTTP details."""
+    setattr(err, "drive_error_reason", reason)
+    if reason and reason not in str(err.msg or ""):
+        base_msg = str(err.msg or "").strip()
+        err.msg = f"{base_msg} ({reason})" if base_msg else reason
+    return err
+
+
+def is_access_denied_http_error(err: Exception) -> bool:
+    """Returns True for HTTP 404 or non-rate-limit HTTP 403 access rejections."""
+    if not isinstance(err, urllib.error.HTTPError):
+        return False
+    if err.code == 404:
+        return True
+    if err.code == 403:
+        reason = getattr(err, "drive_error_reason", None)
+        if reason is None:
+            msg = str(err)
+            for retryable_reason in RETRYABLE_403_REASONS:
+                if retryable_reason in msg:
+                    reason = retryable_reason
+                    break
+        return reason not in RETRYABLE_403_REASONS
+    return False
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    """Parses a numeric Retry-After header clamped to [0.5, 30.0] seconds."""
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if raw is None and hasattr(headers, "get"):
+        raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds <= 0:
+        return None
+    return max(0.5, min(30.0, seconds))
+
+
+def _backoff_delay(
+    attempt: int,
+    retry_after: float | None = None,
+    *,
+    base: float = 0.75,
+    cap: float = 15.0,
+) -> float:
+    """Computes retry delay honoring Retry-After or jittered exponential backoff."""
+    if retry_after is not None:
+        return retry_after
+    return min(cap, base * (2 ** attempt)) * random.uniform(0.75, 1.25)
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise DriveCancelledError("Google Drive operation cancelled.")
+
+
+def _sleep_cancellable(delay: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None:
+        if cancel_event.wait(delay) or cancel_event.is_set():
+            raise DriveCancelledError("Google Drive operation cancelled.")
+        return
+    time.sleep(delay)
+
+
+def _read_urllib_error_body(err: urllib.error.HTTPError) -> bytes:
+    """Safely reads the response body from a urllib HTTPError."""
+    try:
+        if err.fp is not None:
+            return err.read()
+    except Exception:
+        pass
+    return b""
+
+
+def _is_retryable_http_status(status: int, drive_reason: str | None) -> bool:
+    if status in {429, 500, 502, 503, 504}:
+        return True
+    return status == 403 and drive_reason in RETRYABLE_403_REASONS
 
 
 def get_gdrive_db_path() -> Path | None:
@@ -97,9 +241,23 @@ def _find_local_credential_key() -> Path | None:
 
 
 @contextlib.contextmanager
-def open_gdrive_db(db_path: str | Path) -> Iterator[sqlite3.Connection]:
+def open_gdrive_db(db_path: str | Path, *, timeout: float = 30.0) -> Iterator[sqlite3.Connection]:
     """Opens a Google Drive SQLite connection with transaction handling and deterministic close."""
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn, conn:
+    conn = sqlite3.connect(str(db_path), timeout=timeout)
+    with contextlib.closing(conn), conn:
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+        yield conn
+
+
+@contextlib.contextmanager
+def open_gdrive_db_fast_ro(db_path: str | Path, *, timeout: float = 10.0) -> Iterator[sqlite3.Connection]:
+    """Opens an existing Google Drive SQLite database read-only without copying WAL files."""
+    resolved = Path(db_path).resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    with contextlib.closing(conn):
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+        conn.execute("PRAGMA query_only = ON")
         yield conn
 
 
@@ -110,6 +268,12 @@ def _stat_file_signature(path: Path) -> tuple[bool, int, int]:
         return (True, st.st_size, st.st_mtime_ns)
     except FileNotFoundError:
         return (False, 0, 0)
+
+
+def get_gdrive_db_signature(db_path: str | Path) -> tuple[tuple[bool, int, int], tuple[bool, int, int]]:
+    """Returns (db_stat_sig, wal_stat_sig) for change detection between verification and commit."""
+    resolved = Path(db_path).resolve()
+    return (_stat_file_signature(resolved), _stat_file_signature(Path(f"{resolved}-wal")))
 
 
 @contextlib.contextmanager
@@ -197,7 +361,7 @@ class GoogleDriveAuth:
     __slots__ = (
         "key_path", "credentials", "access_token", "token_expiry",
         "_lock", "_missing_google_auth", "_key_mtime_ns", "_using_env_token",
-        "_configured_key_path", "_missing_explicit_key",
+        "_configured_key_path", "_missing_explicit_key", "_auth_request",
     )
 
     def __init__(self, key_path: str | Path | None = None, token: str | None = None) -> None:
@@ -210,6 +374,7 @@ class GoogleDriveAuth:
         self._using_env_token = False
         self._configured_key_path: Path | None = None
         self._missing_explicit_key = False
+        self._auth_request: Any = None
 
         # Check environment variable for token if none provided
         if not self.access_token:
@@ -287,53 +452,268 @@ class GoogleDriveAuth:
             return self.credentials.service_account_email
         return None
 
+    @staticmethod
+    def _expiry_to_timestamp(expiry: Any, fallback: float) -> float:
+        """Converts google-auth expiry (naive UTC in google-auth) to a UTC Unix timestamp."""
+        if expiry is None:
+            return fallback
+        if getattr(expiry, "tzinfo", None) is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return float(expiry.timestamp())
+
+    def _refresh_locked(self, now: float) -> str:
+        """Refreshes OAuth2 credentials. Caller must hold self._lock."""
+        if not self.credentials:
+            if self._missing_google_auth:
+                raise RuntimeError("Google Drive authentication requires the 'google-auth' Python package.")
+            raise RuntimeError("Google Drive credentials not configured or key file missing.")
+
+        if self._auth_request is None:
+            if requests is not None:
+                self._auth_request = google.auth.transport.requests.Request(session=requests.Session())
+            else:
+                self._auth_request = google.auth.transport.requests.Request()
+
+        self.credentials.refresh(self._auth_request)
+        self.access_token = self.credentials.token
+        self.token_expiry = self._expiry_to_timestamp(self.credentials.expiry, now + 3600)
+        return self.access_token
+
     def get_access_token(self) -> str:
         """Returns a valid access token, refreshing if necessary."""
         with self._lock:
             now = time.time()
             if self.access_token and now < (self.token_expiry - 60):
                 return self.access_token
+            return self._refresh_locked(now)
 
-            if not self.credentials:
-                if self._missing_google_auth:
-                    raise RuntimeError("Google Drive authentication requires the 'google-auth' Python package.")
-                raise RuntimeError("Google Drive credentials not configured or key file missing.")
+    def refresh_access_token(self, failed_token: str | None = None) -> str:
+        """Forces a single-flight OAuth2 token refresh after HTTP 401."""
+        with self._lock:
+            if self._using_env_token or not self.credentials:
+                raise RuntimeError("Google Drive access token expired and cannot be refreshed.")
+            now = time.time()
+            if (
+                failed_token is not None
+                and self.access_token
+                and self.access_token != failed_token
+                and now < (self.token_expiry - 60)
+            ):
+                return self.access_token
+            return self._refresh_locked(now)
 
-            request = google.auth.transport.requests.Request()
-            self.credentials.refresh(request)
-            self.access_token = self.credentials.token
-            self.token_expiry = self.credentials.expiry.timestamp() if self.credentials.expiry else (now + 3600)
-            return self.access_token
+    def _request_json(
+        self,
+        url: str,
+        *,
+        timeout: tuple[float, float] = DEFAULT_API_TIMEOUT,
+        max_retries: int = 4,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Fetches JSON from Google Drive API with pooling, retries, 403/429 backoff, and 401 refresh."""
+        _check_cancelled(cancel_event)
+        token = self.get_access_token()
+        transient_attempt = 0
+        refreshed_401 = False
+
+        while True:
+            _check_cancelled(cancel_event)
+            headers = {"Authorization": f"Bearer {token}"}
+
+            try:
+                session = _get_thread_session()
+                if session is not None:
+                    resp = session.get(url, headers=headers, timeout=timeout)
+                    if resp.status_code >= 400:
+                        drive_reason = _extract_drive_error_reason(resp.content)
+                        err = urllib.error.HTTPError(
+                            url, resp.status_code, resp.reason or "", resp.headers, None
+                        )
+                        _attach_drive_error_reason(err, drive_reason)
+                        raise err
+                    return resp.json()
+
+                req = urllib.request.Request(url, headers=headers)
+                read_timeout = timeout[1] if isinstance(timeout, tuple) else float(timeout)
+                with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            except urllib.error.HTTPError as err:
+                status = err.code
+                if status == 401 and not refreshed_401:
+                    refreshed_401 = True
+                    token = self.refresh_access_token(failed_token=token)
+                    continue
+
+                drive_reason = getattr(err, "drive_error_reason", None)
+                if drive_reason is None:
+                    drive_reason = _extract_drive_error_reason(_read_urllib_error_body(err))
+                    _attach_drive_error_reason(err, drive_reason)
+
+                if not _is_retryable_http_status(status, drive_reason) or transient_attempt >= max_retries - 1:
+                    raise
+
+                delay = _backoff_delay(transient_attempt, _parse_retry_after(err.headers))
+                transient_attempt += 1
+                _sleep_cancellable(delay, cancel_event)
+
+            except DriveCancelledError:
+                raise
+
+            except Exception as err:
+                is_transient = (
+                    (requests is not None and isinstance(err, requests.RequestException))
+                    or isinstance(err, (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError))
+                )
+                if not is_transient or transient_attempt >= max_retries - 1:
+                    raise
+
+                delay = _backoff_delay(transient_attempt)
+                transient_attempt += 1
+                _sleep_cancellable(delay, cancel_event)
 
     def list_shared_folders(self) -> list[dict[str, str]]:
         """Queries Google Drive for top-level folders shared with the account."""
-        token = self.get_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
         query = "mimeType = 'application/vnd.google-apps.folder' and trashed = false and sharedWithMe = true"
-        params = {
+        params: dict[str, Any] = {
             "q": query,
-            "fields": "files(id,name)",
-            "pageSize": 100,
-            "orderBy": "name"
+            "fields": "nextPageToken,files(id,name)",
+            "pageSize": "1000",
+            "orderBy": "name",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
         }
-        url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(params)}"
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return [{"id": f["id"], "name": f["name"]} for f in data.get("files", [])]
+        folders: list[dict[str, str]] = []
+        page_token: str | None = None
 
-    def get_folder_metadata(self, folder_id: str) -> dict[str, Any]:
+        while True:
+            if page_token:
+                params["pageToken"] = page_token
+            else:
+                params.pop("pageToken", None)
+            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(params)}"
+            data = self._request_json(url)
+            for item in data.get("files", []):
+                folders.append({"id": item["id"], "name": item["name"]})
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        return folders
+
+    def get_folder_metadata(
+        self,
+        folder_id: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         """Retrieves Drive metadata for folder_id, raising on API or network failure."""
-        token = self.get_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
         encoded_id = urllib.parse.quote(folder_id, safe="")
         url = (
             f"https://www.googleapis.com/drive/v3/files/{encoded_id}"
             "?supportsAllDrives=true&fields=id,name,mimeType,trashed,parents"
         )
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        return self._request_json(url, cancel_event=cancel_event)
+
+    def verify_folders_metadata(
+        self,
+        folder_ids: Sequence[str],
+        *,
+        max_workers: int = 6,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Exception]]:
+        """Concurrently verifies folder metadata for a batch of folder IDs using daemon workers."""
+        unique_ids = list(dict.fromkeys(folder_ids))
+        total = len(unique_ids)
+        if total == 0:
+            return ({}, {})
+
+        _check_cancelled(cancel_event)
+
+        work_queue: queue.Queue[str | None] = queue.Queue()
+        for fid in unique_ids:
+            work_queue.put(fid)
+
+        worker_count = max(1, min(max_workers, total))
+        for _ in range(worker_count):
+            work_queue.put(None)
+
+        results_queue: queue.Queue[tuple[str, dict[str, Any] | None, Exception | None]] = queue.Queue()
+        local_cancel = threading.Event()
+
+        def _is_cancelled() -> bool:
+            return local_cancel.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+        def _worker() -> None:
+            while not _is_cancelled():
+                try:
+                    fid = work_queue.get_nowait()
+                except queue.Empty:
+                    return
+                if fid is None:
+                    return
+                try:
+                    meta = self.get_folder_metadata(fid, cancel_event=cancel_event)
+                    results_queue.put((fid, meta, None))
+                except DriveCancelledError as err:
+                    results_queue.put((fid, None, err))
+                    return
+                except Exception as err:
+                    results_queue.put((fid, None, err))
+
+        threads: list[threading.Thread] = []
+        for idx in range(worker_count):
+            thread = threading.Thread(
+                target=_worker,
+                name=f"gdrive-verify-{idx}",
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+
+        metadata_by_id: dict[str, dict[str, Any]] = {}
+        errors_by_id: dict[str, Exception] = {}
+        completed = 0
+
+        try:
+            while completed < total:
+                if _is_cancelled():
+                    local_cancel.set()
+                    raise DriveCancelledError("Google Drive folder verification cancelled.")
+
+                try:
+                    fid, meta, err = results_queue.get(timeout=0.05)
+                except queue.Empty:
+                    if not any(t.is_alive() for t in threads) and results_queue.empty():
+                        break
+                    continue
+
+                if isinstance(err, DriveCancelledError) or _is_cancelled():
+                    local_cancel.set()
+                    raise DriveCancelledError("Google Drive folder verification cancelled.")
+
+                if err is not None:
+                    errors_by_id[fid] = err
+                elif meta is not None:
+                    metadata_by_id[fid] = meta
+
+                completed += 1
+                if progress_cb is not None:
+                    try:
+                        progress_cb(completed, total)
+                    except Exception:
+                        pass
+        finally:
+            local_cancel.set()
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise DriveCancelledError("Google Drive folder verification cancelled.")
+
+        for thread in threads:
+            thread.join(timeout=0.2)
+
+        return (metadata_by_id, errors_by_id)
 
     def get_folder_info(self, folder_id: str) -> dict[str, str] | None:
         """Retrieves folder details for a given folder identifier."""
@@ -437,6 +817,7 @@ class GoogleDriveStream:
 
     CHUNK_SIZE = 256 * 1024  # 256 KB read chunks from HTTP stream
     MAX_BUFFER_CHUNKS = 16   # 4 MB prefetch buffer in RAM
+    MAX_STREAM_RETRIES = 4   # Consecutive transient failures without forward progress
 
     def __init__(
         self,
@@ -452,6 +833,8 @@ class GoogleDriveStream:
         self.position = 0
         self.closed = False
         self._error: Exception | None = None
+        self._worker_done = False
+        self._expected_etag: str | None = None
 
         # Internal prefetch buffer
         self._queue: collections.deque[bytes] = collections.deque()
@@ -468,90 +851,481 @@ class GoogleDriveStream:
 
     def _start_prefetch_worker(self, offset: int) -> None:
         """Starts or restarts the background HTTP streaming worker at offset."""
-        self._stop_prefetch_worker()
-
         with self._queue_lock:
+            if self.closed:
+                raise ValueError("I/O operation on closed GoogleDriveStream")
+
+            if self._worker_thread is not None:
+                self._worker_stop.set()
+                self._queue_cond.notify_all()
+                self._worker_thread = None
+
             self._queue.clear()
             self._queue_bytes = 0
+            self._error = None
+            self._worker_done = False
 
-        worker_stop = threading.Event()
-        self._worker_stop = worker_stop
-        self._worker_offset = offset
-        self._worker_thread = threading.Thread(
-            target=self._worker_loop,
-            args=(offset, worker_stop),
-            name=f"gdrive-stream-{self.file_id[:8]}",
-            daemon=True,
-        )
-        self._worker_thread.start()
+            worker_stop = threading.Event()
+            self._worker_stop = worker_stop
+            self._worker_offset = offset
+            worker = threading.Thread(
+                target=self._worker_loop,
+                args=(offset, worker_stop),
+                name=f"gdrive-stream-{self.file_id[:8]}",
+                daemon=True,
+            )
+            self._worker_thread = worker
+
+        worker.start()
 
     def _stop_prefetch_worker(self) -> None:
         """Stops the active background prefetch worker without blocking."""
-        if self._worker_thread and self._worker_thread.is_alive():
+        with self._queue_lock:
             self._worker_stop.set()
-            with self._queue_lock:
-                self._queue_cond.notify_all()
-        self._worker_thread = None
+            self._worker_thread = None
+            self._queue_cond.notify_all()
+
+    @staticmethod
+    def _parse_unsigned_int(raw: str) -> int | None:
+        if not raw or not raw.isascii() or not raw.isdigit():
+            return None
+        return int(raw)
+
+    @classmethod
+    def _parse_content_range(cls, content_range: str | None) -> tuple[int, int, int] | None:
+        """Parses 'bytes <start>-<end>/<total>' strictly with an exact single space after 'bytes'."""
+        if not content_range:
+            return None
+        value = content_range.strip()
+        if len(value) < 7 or value[:6].lower() != "bytes ":
+            return None
+        rest = value[6:]
+        if "/" not in rest:
+            return None
+        range_part, total_part = rest.split("/", 1)
+        if "-" not in range_part:
+            return None
+        start_str, end_str = range_part.split("-", 1)
+        start = cls._parse_unsigned_int(start_str)
+        end = cls._parse_unsigned_int(end_str)
+        total = cls._parse_unsigned_int(total_part)
+        if start is None or end is None or total is None:
+            return None
+        if start > end or end >= total:
+            return None
+        return (start, end, total)
+
+    @staticmethod
+    def _normalize_etag(headers: Any) -> str | None:
+        if not headers or not hasattr(headers, "get"):
+            return None
+        raw = headers.get("ETag") or headers.get("etag")
+        if not raw:
+            return None
+        etag = str(raw).strip()
+        return etag or None
+
+    def _validate_stream_headers(
+        self,
+        status: int,
+        headers: Any,
+        current_offset: int,
+        expected_etag: str | None,
+    ) -> tuple[str | None, int | None, str | None]:
+        """Validates Range, total size, Content-Length, and ETag invariants.
+
+        Returns (updated_etag, allowed_response_bytes, error_msg).
+        """
+        resp_etag = self._normalize_etag(headers)
+        if expected_etag is not None:
+            if resp_etag is None:
+                return (
+                    expected_etag,
+                    None,
+                    f"Google Drive omitted ETag on resume at byte {current_offset}",
+                )
+            if resp_etag != expected_etag:
+                return (
+                    expected_etag,
+                    None,
+                    f"Google Drive file changed mid-transfer (ETag mismatch at byte {current_offset})",
+                )
+        updated_etag = expected_etag or resp_etag
+
+        content_range = headers.get("Content-Range") if headers and hasattr(headers, "get") else None
+        content_length_raw = headers.get("Content-Length") if headers and hasattr(headers, "get") else None
+        content_length: int | None = None
+        if content_length_raw is not None:
+            content_length = self._parse_unsigned_int(str(content_length_raw).strip())
+            if content_length is None:
+                return (
+                    updated_etag,
+                    None,
+                    f"Google Drive returned malformed Content-Length '{content_length_raw}'",
+                )
+
+        if current_offset > 0:
+            if status != 206:
+                return (
+                    updated_etag,
+                    None,
+                    f"Google Drive ignored Range resume at byte {current_offset} (HTTP {status})",
+                )
+            parsed = self._parse_content_range(content_range)
+            if parsed is None:
+                return (
+                    updated_etag,
+                    None,
+                    f"Google Drive omitted or returned invalid Content-Range on resume at byte {current_offset}",
+                )
+            start, end, total = parsed
+            if start != current_offset or total != self.file_size:
+                return (
+                    updated_etag,
+                    None,
+                    f"Google Drive Content-Range mismatch at byte {current_offset} "
+                    f"(got start={start}, total={total}, expected total={self.file_size})",
+                )
+            expected_span = end - start + 1
+            if content_length is not None and content_length != expected_span:
+                return (
+                    updated_etag,
+                    None,
+                    f"Google Drive Content-Length mismatch on resume at byte {current_offset} "
+                    f"(Content-Length={content_length}, Content-Range span={expected_span})",
+                )
+            return (updated_etag, expected_span, None)
+
+        if status == 206:
+            parsed = self._parse_content_range(content_range)
+            if parsed is None:
+                return (updated_etag, None, "Google Drive returned HTTP 206 with invalid Content-Range")
+            start, end, total = parsed
+            if start != 0 or total != self.file_size:
+                return (
+                    updated_etag,
+                    None,
+                    f"Google Drive file size mismatch (Content-Range start={start}, total={total}, "
+                    f"expected={self.file_size})",
+                )
+            expected_span = end - start + 1
+            if content_length is not None and content_length != expected_span:
+                return (
+                    updated_etag,
+                    None,
+                    f"Google Drive Content-Length mismatch (Content-Length={content_length}, "
+                    f"Content-Range span={expected_span})",
+                )
+            return (updated_etag, expected_span, None)
+
+        if content_length is not None and content_length != self.file_size:
+            return (
+                updated_etag,
+                None,
+                f"Google Drive file size mismatch (Content-Length={content_length}, expected={self.file_size})",
+            )
+
+        return (updated_etag, self.file_size, None)
+
+    def _enqueue_chunk(self, chunk: bytes, stop_event: threading.Event) -> bool:
+        """Appends a chunk to the bounded prefetch queue with backpressure."""
+        with self._queue_lock:
+            while len(self._queue) >= self.MAX_BUFFER_CHUNKS and not stop_event.is_set():
+                self._queue_cond.wait(timeout=0.1)
+            if stop_event.is_set() or stop_event is not self._worker_stop or self.closed:
+                return False
+            self._queue.append(chunk)
+            self._queue_bytes += len(chunk)
+            self._queue_cond.notify()
+            return True
 
     def _worker_loop(self, start_offset: int, stop_event: threading.Event) -> None:
-        """Background loop streaming chunks over HTTP Range from Google Drive."""
-        if start_offset >= self.file_size or stop_event.is_set():
-            return
+        """Background loop streaming chunks over HTTP Range with resume and bounded retries."""
+        fatal_error: Exception | None = None
+        current_offset = start_offset
+        consecutive_failures = 0
+        refreshed_401 = False
+        token: str | None = None
+        encoded_id = urllib.parse.quote(self.file_id, safe="")
+        url = f"https://www.googleapis.com/drive/v3/files/{encoded_id}?alt=media&supportsAllDrives=true"
 
-        token = self.auth.get_access_token()
-        url = (
-            f"https://www.googleapis.com/drive/v3/files/{self.file_id}"
-            f"?alt=media&supportsAllDrives=true"
-        )
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Range": f"bytes={start_offset}-",
-            },
-        )
+        def _validate_and_persist_etag(
+            status: int,
+            resp_headers: Any,
+            offset: int,
+        ) -> tuple[int | None, str | None]:
+            with self._queue_lock:
+                cur_etag = self._expected_etag
+            new_etag, allowed, err_msg = self._validate_stream_headers(
+                status, resp_headers, offset, cur_etag
+            )
+            if err_msg is not None or allowed is None:
+                return (None, err_msg or "Invalid Google Drive stream headers")
+            if new_etag is not None and new_etag != cur_etag:
+                with self._queue_lock:
+                    if stop_event is self._worker_stop and not stop_event.is_set():
+                        if self._expected_etag is None:
+                            self._expected_etag = new_etag
+                        elif self._expected_etag != new_etag:
+                            return (
+                                None,
+                                f"Google Drive file changed mid-transfer (ETag mismatch at byte {offset})",
+                            )
+            return (allowed, None)
 
         try:
-            with urllib.request.urlopen(req, timeout=15.0) as resp:
-                while not stop_event.is_set():
-                    # Backpressure: pause reading from HTTP if buffer exceeds limit
-                    with self._queue_lock:
-                        while len(self._queue) >= self.MAX_BUFFER_CHUNKS and not stop_event.is_set():
-                            self._queue_cond.wait(timeout=0.1)
+            while current_offset < self.file_size and not stop_event.is_set():
+                if token is None:
+                    token = self.auth.get_access_token()
 
+                headers = {
+                    "Authorization": f"Bearer {token}",
+                    "Range": f"bytes={current_offset}-",
+                }
+                received_bytes = False
+                session = _get_thread_session()
+
+                try:
+                    if session is not None:
+                        with session.get(
+                            url, headers=headers, stream=True, timeout=DEFAULT_STREAM_TIMEOUT
+                        ) as resp:
+                            status = resp.status_code
+                            if status == 401 and not refreshed_401:
+                                refreshed_401 = True
+                                token = self.auth.refresh_access_token(failed_token=token)
+                                continue
+
+                            if status >= 400:
+                                drive_reason = _extract_drive_error_reason(resp.content)
+                                suffix = f" ({drive_reason})" if drive_reason else ""
+                                if _is_retryable_http_status(status, drive_reason):
+                                    if consecutive_failures >= self.MAX_STREAM_RETRIES:
+                                        fatal_error = OSError(
+                                            f"Google Drive stream failed after retries (HTTP {status}{suffix})"
+                                        )
+                                        break
+                                    delay = _backoff_delay(
+                                        consecutive_failures, _parse_retry_after(resp.headers)
+                                    )
+                                    consecutive_failures += 1
+                                    if stop_event.wait(delay):
+                                        break
+                                    continue
+
+                                fatal_error = OSError(
+                                    f"Google Drive stream rejected (HTTP {status}{suffix})"
+                                )
+                                break
+
+                            allowed_bytes, header_err = _validate_and_persist_etag(
+                                status, resp.headers, current_offset
+                            )
+                            if header_err is not None or allowed_bytes is None:
+                                fatal_error = OSError(header_err or "Invalid Google Drive stream headers")
+                                break
+
+                            response_bytes_read = 0
+                            for chunk in resp.iter_content(chunk_size=self.CHUNK_SIZE):
+                                if stop_event.is_set():
+                                    break
+                                if not chunk:
+                                    continue
+                                if (
+                                    response_bytes_read + len(chunk) > allowed_bytes
+                                    or current_offset + len(chunk) > self.file_size
+                                ):
+                                    fatal_error = OSError(
+                                        f"Google Drive stream exceeded declared length "
+                                        f"({response_bytes_read + len(chunk)} > {allowed_bytes})"
+                                    )
+                                    break
+                                received_bytes = True
+                                response_bytes_read += len(chunk)
+                                current_offset += len(chunk)
+                                consecutive_failures = 0
+                                refreshed_401 = False
+                                if not self._enqueue_chunk(chunk, stop_event):
+                                    break
+                            if fatal_error is not None:
+                                break
+                    else:
+                        req = urllib.request.Request(url, headers=headers)
+                        with urllib.request.urlopen(req, timeout=DEFAULT_STREAM_TIMEOUT[1]) as resp:
+                            status = getattr(resp, "status", 200)
+                            allowed_bytes, header_err = _validate_and_persist_etag(
+                                status, resp.headers, current_offset
+                            )
+                            if header_err is not None or allowed_bytes is None:
+                                fatal_error = OSError(header_err or "Invalid Google Drive stream headers")
+                                break
+
+                            response_bytes_read = 0
+                            while not stop_event.is_set():
+                                chunk = resp.read(self.CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                if (
+                                    response_bytes_read + len(chunk) > allowed_bytes
+                                    or current_offset + len(chunk) > self.file_size
+                                ):
+                                    fatal_error = OSError(
+                                        f"Google Drive stream exceeded declared length "
+                                        f"({response_bytes_read + len(chunk)} > {allowed_bytes})"
+                                    )
+                                    break
+                                received_bytes = True
+                                response_bytes_read += len(chunk)
+                                current_offset += len(chunk)
+                                consecutive_failures = 0
+                                refreshed_401 = False
+                                if not self._enqueue_chunk(chunk, stop_event):
+                                    break
+                            if fatal_error is not None:
+                                break
+
+                    if stop_event.is_set() or current_offset >= self.file_size:
+                        break
+
+                    # Premature clean EOF before file_size: resume from current_offset
+                    if not received_bytes:
+                        if consecutive_failures >= self.MAX_STREAM_RETRIES:
+                            fatal_error = OSError(
+                                f"Google Drive stream ended prematurely at byte {current_offset}/{self.file_size}"
+                            )
+                            break
+                        delay = _backoff_delay(consecutive_failures)
+                        consecutive_failures += 1
+                        if stop_event.wait(delay):
+                            break
+
+                except urllib.error.HTTPError as err:
+                    status = err.code
+                    if status == 401 and not refreshed_401:
+                        refreshed_401 = True
+                        token = self.auth.refresh_access_token(failed_token=token)
+                        continue
+
+                    drive_reason = getattr(err, "drive_error_reason", None)
+                    if drive_reason is None:
+                        drive_reason = _extract_drive_error_reason(_read_urllib_error_body(err))
+                    suffix = f" ({drive_reason})" if drive_reason else ""
+
+                    if _is_retryable_http_status(status, drive_reason):
+                        if consecutive_failures >= self.MAX_STREAM_RETRIES:
+                            fatal_error = OSError(
+                                f"Google Drive stream failed after retries (HTTP {status}{suffix})"
+                            )
+                            break
+                        delay = _backoff_delay(consecutive_failures, _parse_retry_after(err.headers))
+                        consecutive_failures += 1
+                        if stop_event.wait(delay):
+                            break
+                        continue
+
+                    fatal_error = OSError(f"Google Drive stream rejected (HTTP {status}{suffix})")
+                    break
+
+                except Exception as err:
                     if stop_event.is_set():
                         break
-
-                    chunk = resp.read(self.CHUNK_SIZE)
-                    if not chunk:
+                    is_transient = (
+                        (requests is not None and isinstance(err, requests.RequestException))
+                        or isinstance(err, (urllib.error.URLError, TimeoutError, OSError))
+                    )
+                    if not is_transient or consecutive_failures >= self.MAX_STREAM_RETRIES:
+                        fatal_error = err
                         break
-
-                    with self._queue_lock:
-                        if stop_event.is_set():
-                            break
-                        self._queue.append(chunk)
-                        self._queue_bytes += len(chunk)
-                        self._queue_cond.notify()
+                    delay = _backoff_delay(consecutive_failures)
+                    consecutive_failures += 1
+                    if stop_event.wait(delay):
+                        break
 
         except Exception as err:
             if not stop_event.is_set():
-                self._error = err
+                fatal_error = err
         finally:
             with self._queue_lock:
+                if stop_event is self._worker_stop:
+                    if fatal_error is not None and not stop_event.is_set():
+                        self._error = fatal_error
+                    self._worker_done = True
                 self._queue_cond.notify_all()
+
+    def _drain_queue_locked(self, max_bytes: int) -> bytes:
+        """Drains up to max_bytes from self._queue. Caller must hold self._queue_lock."""
+        first = self._queue[0]
+        if len(first) >= max_bytes:
+            if len(first) == max_bytes:
+                chunk = self._queue.popleft()
+            else:
+                chunk = first[:max_bytes]
+                self._queue[0] = first[max_bytes:]
+            self._queue_bytes -= len(chunk)
+            self._queue_cond.notify_all()
+            return chunk
+
+        result = bytearray()
+        remaining = max_bytes
+        while self._queue and remaining > 0:
+            head = self._queue[0]
+            if len(head) <= remaining:
+                self._queue.popleft()
+                result.extend(head)
+                self._queue_bytes -= len(head)
+                remaining -= len(head)
+            else:
+                result.extend(head[:remaining])
+                self._queue[0] = head[remaining:]
+                self._queue_bytes -= remaining
+                remaining = 0
+
+        self._queue_cond.notify_all()
+        return bytes(result)
+
+    def read_nowait(self, size: int = -1) -> bytes | None:
+        """Non-blocking read for NetworkThread.
+
+        Returns buffered bytes, b'' at EOF, None while waiting on the prefetch worker,
+        or raises OSError if the prefetch worker failed.
+        """
+        with self._queue_lock:
+            if self.closed:
+                raise ValueError("I/O operation on closed GoogleDriveStream")
+
+            if self.position >= self.file_size:
+                return b""
+
+            bytes_to_read = (self.file_size - self.position) if size < 0 else min(size, self.file_size - self.position)
+            if bytes_to_read <= 0:
+                return b""
+
+            if self._queue:
+                data = self._drain_queue_locked(bytes_to_read)
+                self.position += len(data)
+                return data
+
+            if self._error is not None:
+                raise OSError(f"Google Drive stream failed: {self._error}") from self._error
+
+            if self._worker_done:
+                raise OSError("Google Drive stream ended prematurely")
+
+            return None
 
     def read(self, size: int = -1) -> bytes:
         """Reads up to size bytes from the seekable stream."""
-        if self.closed:
-            raise ValueError("I/O operation on closed GoogleDriveStream")
+        with self._queue_lock:
+            if self.closed:
+                raise ValueError("I/O operation on closed GoogleDriveStream")
 
-        if self.position >= self.file_size:
-            return b""
+            if self.position >= self.file_size:
+                return b""
 
-        if size < 0:
-            bytes_to_read = self.file_size - self.position
-        else:
-            bytes_to_read = min(size, self.file_size - self.position)
+            if size < 0:
+                bytes_to_read = self.file_size - self.position
+            else:
+                bytes_to_read = min(size, self.file_size - self.position)
 
         if bytes_to_read == 0:
             return b""
@@ -559,39 +1333,35 @@ class GoogleDriveStream:
         result = bytearray()
         remaining = bytes_to_read
 
-        while remaining > 0 and not self.closed:
+        while remaining > 0:
             chunk_to_take = b""
 
             with self._queue_lock:
-                while not self._queue and not self.closed and not self._worker_stop.is_set():
-                    # Wait for worker to push bytes into queue
-                    if not self._worker_thread or not self._worker_thread.is_alive():
-                        break
+                while (
+                    not self._queue
+                    and not self.closed
+                    and not self._worker_stop.is_set()
+                    and not self._worker_done
+                ):
                     self._queue_cond.wait(timeout=0.2)
 
-                if self._queue:
-                    first = self._queue.popleft()
-                    if len(first) <= remaining:
-                        chunk_to_take = first
-                        self._queue_bytes -= len(first)
-                    else:
-                        # Split chunk
-                        chunk_to_take = first[:remaining]
-                        leftover = first[remaining:]
-                        self._queue.appendleft(leftover)
-                        self._queue_bytes -= len(chunk_to_take)
+                if self.closed:
+                    break
 
-                    self._queue_cond.notify_all()
+                if self._queue:
+                    chunk_to_take = self._drain_queue_locked(remaining)
+                else:
+                    worker_err = self._error
 
             if not chunk_to_take:
                 if self.position < self.file_size:
                     msg = (
-                        f"Google Drive stream ended prematurely: {self._error}"
-                        if self._error
+                        f"Google Drive stream ended prematurely: {worker_err}"
+                        if worker_err
                         else "Google Drive stream ended prematurely"
                     )
-                    if self._error:
-                        raise OSError(msg) from self._error
+                    if worker_err:
+                        raise OSError(msg) from worker_err
                     raise OSError(msg)
                 break
 
@@ -603,26 +1373,26 @@ class GoogleDriveStream:
 
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
         """Moves stream position. Restarts prefetch worker if non-sequential."""
-        if self.closed:
-            raise ValueError("I/O operation on closed GoogleDriveStream")
+        with self._queue_lock:
+            if self.closed:
+                raise ValueError("I/O operation on closed GoogleDriveStream")
 
-        if whence == os.SEEK_SET:
-            target = offset
-        elif whence == os.SEEK_CUR:
-            target = self.position + offset
-        elif whence == os.SEEK_END:
-            target = self.file_size + offset
-        else:
-            raise ValueError(f"Invalid whence argument: {whence}")
+            if whence == os.SEEK_SET:
+                target = offset
+            elif whence == os.SEEK_CUR:
+                target = self.position + offset
+            elif whence == os.SEEK_END:
+                target = self.file_size + offset
+            else:
+                raise ValueError(f"Invalid whence argument: {whence}")
 
-        target = max(0, min(target, self.file_size))
+            target = max(0, min(target, self.file_size))
 
-        if target == self.position:
-            return self.position
+            if target == self.position:
+                return self.position
 
-        # Re-position stream
-        self.position = target
-        self._error = None
+            self.position = target
+
         self._start_prefetch_worker(target)
         return self.position
 
@@ -632,9 +1402,13 @@ class GoogleDriveStream:
 
     def close(self) -> None:
         """Closes the stream and terminates the prefetch worker."""
-        if not self.closed:
+        with self._queue_lock:
+            if self.closed:
+                return
             self.closed = True
-            self._stop_prefetch_worker()
+            self._worker_stop.set()
+            self._worker_thread = None
+            self._queue_cond.notify_all()
 
     def __enter__(self) -> GoogleDriveStream:
         return self
@@ -665,49 +1439,56 @@ class GoogleDriveIndexer:
         self.auth = auth or get_default_auth()
         self._cache_folders = cache_folders
         self._folders_cache: dict[str, tuple[str, tuple[str, ...]]] | None = None
-        self._session = requests.Session() if requests is not None else None
+        self._db_initialized = False
         if init_db:
             self._init_db()
 
-    def _fetch_json(self, url: str, headers: dict[str, str], max_retries: int = 3) -> dict[str, Any]:
-        """Fetches JSON from Drive API with keep-alive and bounded retries for transient errors."""
-        last_error: Exception | None = None
-        for attempt in range(max_retries):
-            try:
-                if self._session is not None:
-                    resp = self._session.get(url, headers=headers, timeout=15.0)
-                    if resp.status_code >= 400:
-                        raise urllib.error.HTTPError(
-                            url, resp.status_code, resp.reason or "", resp.headers, None
-                        )
-                    return resp.json()
+    @staticmethod
+    def _dedupe_roots(roots: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Deduplicates (root_folder_id, virtual_root_name) pairs keeping the first entry per root ID."""
+        seen: set[str] = set()
+        deduped: list[tuple[str, str]] = []
+        for root_id, vname in roots:
+            if not root_id or root_id in seen:
+                continue
+            seen.add(root_id)
+            deduped.append((root_id, vname))
+        return deduped
 
-                req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=15.0) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as err:
-                if err.code < 500 and err.code != 429:
-                    raise
-                last_error = err
-            except Exception as err:
-                if requests is not None and isinstance(err, requests.RequestException):
-                    last_error = err
-                elif isinstance(err, (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError)):
-                    last_error = err
-                else:
-                    raise
+    def _fetch_json(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        max_retries: int = 4,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Fetches JSON from Drive API via the shared retryable auth transport."""
+        del headers
+        return self.auth._request_json(url, max_retries=max_retries, cancel_event=cancel_event)
 
-            if attempt < max_retries - 1:
-                time.sleep(0.5 * (attempt + 1))
-
-        assert last_error is not None
-        raise last_error
-
-    def _get_changes_start_token(self, headers: dict[str, str]) -> str:
+    def get_start_page_token(
+        self,
+        headers: dict[str, str] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
         """Fetches the current Google Drive changes startPageToken."""
         url = "https://www.googleapis.com/drive/v3/changes/startPageToken?supportsAllDrives=true"
-        data = self._fetch_json(url, headers)
+        data = self._fetch_json(url, headers, cancel_event=cancel_event)
         return str(data["startPageToken"])
+
+    def _get_changes_start_token(
+        self,
+        headers: dict[str, str] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Fetches the current Google Drive changes startPageToken."""
+        return self.get_start_page_token(headers, cancel_event=cancel_event)
+
+    def _ensure_db_initialized(self) -> None:
+        if not self._db_initialized or not self.db_path.is_file():
+            self._init_db()
 
     def _init_db(self) -> None:
         """Creates the metadata tables and indices if not present."""
@@ -750,18 +1531,18 @@ class GoogleDriveIndexer:
             if idx_row and "COLLATE NOCASE" not in (idx_row[0] or "").upper():
                 conn.execute("DROP INDEX IF EXISTS idx_virtual_path")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_virtual_path ON files(virtual_path COLLATE NOCASE)")
+        self._db_initialized = True
 
     def fetch_folder_graph(
         self,
         headers: dict[str, str] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, tuple[str, tuple[str, ...]]]:
         """Fetches all accessible non-trashed Drive folders as id -> (name, parents)."""
+        _check_cancelled(cancel_event)
         if self._cache_folders and self._folders_cache is not None:
             return self._folders_cache
-
-        if headers is None:
-            token = self.auth.get_access_token()
-            headers = {"Authorization": f"Bearer {token}"}
 
         folder_params = {
             "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder'",
@@ -774,10 +1555,13 @@ class GoogleDriveIndexer:
         page_token = None
 
         while True:
+            _check_cancelled(cancel_event)
             if page_token:
                 folder_params["pageToken"] = page_token
+            else:
+                folder_params.pop("pageToken", None)
             url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(folder_params)}"
-            data = self._fetch_json(url, headers)
+            data = self._fetch_json(url, headers, cancel_event=cancel_event)
 
             for f in data.get("files", []):
                 fid = f["id"]
@@ -794,57 +1578,154 @@ class GoogleDriveIndexer:
 
         return folders
 
-    def _discover_folder_paths(
+    @staticmethod
+    def _build_children_map(
+        folder_graph: dict[str, tuple[str, tuple[str, ...]]]
+    ) -> dict[str, list[tuple[str, str]]]:
+        """Builds a single-pass parent -> [(child_id, child_name)] adjacency map."""
+        children_by_parent: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+        for fid, (fname, fparents) in folder_graph.items():
+            if fparents:
+                children_by_parent[fparents[0]].append((fid, fname))
+        return children_by_parent
+
+    def _discover_external_subfolders(
         self,
-        root_folder_id: str,
-        virtual_root_name: str,
-        headers: dict[str, str]
-    ) -> dict[str, str]:
-        """Discovers folder hierarchy descending from root_folder_id."""
-        folders = self.fetch_folder_graph(headers)
-        folder_paths: dict[str, str] = {root_folder_id: virtual_root_name}
-        visiting: set[str] = set()
+        seed_folders: Sequence[tuple[str, str, str]],
+        folder_map: dict[str, tuple[str, str]],
+        external_folder_ids: set[str],
+        *,
+        boundary_root_ids: AbstractSet[str] = frozenset(),
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        """Runs parent-chunked BFS folder discovery for roots absent from the global folder graph."""
+        frontier: list[tuple[str, str, str]] = list(seed_folders)
+        visited: set[str] = {fid for fid, _, _ in seed_folders}
 
-        def resolve_path(fid: str) -> str | None:
-            if fid in folder_paths:
-                return folder_paths[fid]
-            if fid not in folders or fid in visiting:
-                return None
-            fname, fparents = folders[fid]
-            fpid = fparents[0] if fparents else None
-            if not fpid:
-                return None
-            visiting.add(fid)
-            try:
-                parent_resolved = resolve_path(fpid)
-            finally:
-                visiting.discard(fid)
-            if parent_resolved:
-                path = f"{parent_resolved}\\{fname}"
-                folder_paths[fid] = path
-                return path
-            return None
+        while frontier:
+            _check_cancelled(cancel_event)
+            batch_by_id = {fid: (root_id, vpath) for fid, root_id, vpath in frontier}
+            frontier_ids = list(batch_by_id.keys())
+            next_frontier: list[tuple[str, str, str]] = []
 
-        for fid in list(folders.keys()):
-            resolve_path(fid)
+            for i in range(0, len(frontier_ids), 25):
+                _check_cancelled(cancel_event)
+                chunk = frontier_ids[i:i + 25]
+                query = (
+                    f"({' or '.join(f'{chr(39)}{fid}{chr(39)} in parents' for fid in chunk)}) "
+                    "and trashed = false and mimeType = 'application/vnd.google-apps.folder'"
+                )
+                params: dict[str, Any] = {
+                    "q": query,
+                    "pageSize": "1000",
+                    "fields": "nextPageToken,files(id,name,parents)",
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                }
+                page_token = None
+                while True:
+                    _check_cancelled(cancel_event)
+                    if page_token:
+                        params["pageToken"] = page_token
+                    else:
+                        params.pop("pageToken", None)
+                    url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(params)}"
+                    data = self._fetch_json(url, cancel_event=cancel_event)
+                    for item in data.get("files", []):
+                        child_id = item["id"]
+                        if child_id in visited:
+                            continue
+                        parents = item.get("parents", [])
+                        pid = parents[0] if parents else None
+                        if not pid or pid not in batch_by_id:
+                            continue
+                        root_id, parent_vpath = batch_by_id[pid]
+                        # Never steal another configured root or any folder already mapped to another root
+                        if (child_id in boundary_root_ids and child_id != root_id) or (
+                            child_id in folder_map and folder_map[child_id][0] != root_id
+                        ):
+                            continue
+                        child_name = item.get("name", "Untitled")
+                        child_vpath = f"{parent_vpath}\\{child_name}"
+                        visited.add(child_id)
+                        folder_map[child_id] = (root_id, child_vpath)
+                        external_folder_ids.add(child_id)
+                        next_frontier.append((child_id, root_id, child_vpath))
 
-        return folder_paths
+                    page_token = data.get("nextPageToken")
+                    if not page_token:
+                        break
 
-    def _parse_file_row(
+            frontier = next_frontier
+
+    def build_roots_folder_map(
+        self,
+        roots: Sequence[tuple[str, str]],
+        folder_graph: dict[str, tuple[str, tuple[str, ...]]] | None = None,
+        *,
+        external_roots: set[str] | None = None,
+        removed_roots: set[str] | None = None,
+        excluded_root_ids: AbstractSet[str] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[dict[str, tuple[str, str]], set[str]]:
+        """Maps all folders descending from roots as folder_id -> (root_folder_id, virtual_path)."""
+        deduped = self._dedupe_roots(roots)
+        if not deduped:
+            return ({}, set())
+
+        _check_cancelled(cancel_event)
+        if folder_graph is None:
+            folder_graph = self.fetch_folder_graph(cancel_event=cancel_event)
+
+        children_by_parent = self._build_children_map(folder_graph)
+        folder_map: dict[str, tuple[str, str]] = {}
+        external_folder_ids: set[str] = set()
+        external_seed_set = set(external_roots or ())
+        removed_root_set = set(removed_roots or ())
+        configured_root_ids = {rid for rid, _vname in deduped}
+        boundary_root_ids = configured_root_ids | set(excluded_root_ids or ())
+        external_seeds: list[tuple[str, str, str]] = []
+
+        for root_id, virtual_root_name in deduped:
+            if root_id in removed_root_set:
+                continue
+            folder_map[root_id] = (root_id, virtual_root_name)
+            queue_bfs: collections.deque[tuple[str, str]] = collections.deque([(root_id, virtual_root_name)])
+            while queue_bfs:
+                curr_id, curr_vpath = queue_bfs.popleft()
+                for child_id, child_name in children_by_parent.get(curr_id, ()):
+                    # Never descend into another configured/excluded root so each root owns its subtree boundary
+                    if child_id in folder_map or (child_id in boundary_root_ids and child_id != root_id):
+                        continue
+                    child_vpath = f"{curr_vpath}\\{child_name}"
+                    folder_map[child_id] = (root_id, child_vpath)
+                    queue_bfs.append((child_id, child_vpath))
+
+            if root_id in external_seed_set or root_id not in folder_graph:
+                external_folder_ids.add(root_id)
+                external_seeds.append((root_id, root_id, virtual_root_name))
+
+        if external_seeds:
+            self._discover_external_subfolders(
+                external_seeds,
+                folder_map,
+                external_folder_ids,
+                boundary_root_ids=boundary_root_ids,
+                cancel_event=cancel_event,
+            )
+
+        return (folder_map, external_folder_ids)
+
+    def _build_file_row(
         self,
         item: dict[str, Any],
-        folder_paths: dict[str, str],
-        root_folder_id: str | None = None
-    ) -> tuple[Any, ...] | None:
-        """Constructs a database row tuple for an item if it belongs to folder_paths."""
-        parents = item.get("parents", [])
-        pid = parents[0] if parents else None
-        if not pid or pid not in folder_paths:
-            return None
-
+        parent_id: str,
+        parent_path: str,
+        root_folder_id: str | None,
+    ) -> tuple[Any, ...]:
+        """Constructs a 13-column FileRow tuple for a Drive file item."""
         item_id = item["id"]
         item_name = item.get("name", "Untitled")
-        parent_path = folder_paths[pid]
         virtual_path = f"{parent_path}\\{item_name}"
         size = int(item.get("size", 0)) if "size" in item else 0
         mime = item.get("mimeType", "")
@@ -858,7 +1739,7 @@ class GoogleDriveIndexer:
 
         return (
             item_id,
-            pid,
+            parent_id,
             virtual_path,
             item_name,
             size,
@@ -869,8 +1750,162 @@ class GoogleDriveIndexer:
             bitdepth,
             duration,
             mtime,
-            root_folder_id
+            root_folder_id,
         )
+
+    def _parse_file_row_from_map(
+        self,
+        item: dict[str, Any],
+        folder_map: dict[str, tuple[str, str]],
+    ) -> tuple[Any, ...] | None:
+        """Constructs a 13-column FileRow tuple if item's parent belongs to folder_map."""
+        parents = item.get("parents", [])
+        pid = parents[0] if parents else None
+        if not pid or pid not in folder_map:
+            return None
+        root_folder_id, parent_path = folder_map[pid]
+        return self._build_file_row(item, pid, parent_path, root_folder_id)
+
+    def _parse_file_row(
+        self,
+        item: dict[str, Any],
+        folder_paths: dict[str, str],
+        root_folder_id: str | None = None
+    ) -> tuple[Any, ...] | None:
+        """Constructs a database row tuple for an item if it belongs to folder_paths."""
+        parents = item.get("parents", [])
+        pid = parents[0] if parents else None
+        if not pid or pid not in folder_paths:
+            return None
+        return self._build_file_row(item, pid, folder_paths[pid], root_folder_id)
+
+    def _iter_root_file_pages(
+        self,
+        folder_map: dict[str, tuple[str, str]],
+        external_folder_ids: set[str],
+        *,
+        include_full_rows: bool,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[list[dict[str, Any]]]:
+        """Streams Drive API file pages across all normal and external folders in one shared pass."""
+        normal_fids = [fid for fid in folder_map if fid not in external_folder_ids]
+        queries: list[str] = []
+
+        if normal_fids:
+            if len(normal_fids) <= 150:
+                queries.extend(
+                    f"({' or '.join(f'{chr(39)}{fid}{chr(39)} in parents' for fid in normal_fids[i:i + 25])}) "
+                    "and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+                    for i in range(0, len(normal_fids), 25)
+                )
+            else:
+                queries.append("trashed = false and mimeType != 'application/vnd.google-apps.folder'")
+
+        if external_folder_ids:
+            ext_fids = sorted(external_folder_ids)
+            queries.extend(
+                f"({' or '.join(f'{chr(39)}{fid}{chr(39)} in parents' for fid in ext_fids[i:i + 25])}) "
+                "and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+                for i in range(0, len(ext_fids), 25)
+            )
+
+        fields = (
+            "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime,createdTime)"
+            if include_full_rows
+            else "nextPageToken,files(id,name,parents)"
+        )
+
+        for query in queries:
+            _check_cancelled(cancel_event)
+            file_params: dict[str, Any] = {
+                "q": query,
+                "pageSize": "1000",
+                "fields": fields,
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            page_token = None
+            while True:
+                _check_cancelled(cancel_event)
+                if page_token:
+                    file_params["pageToken"] = page_token
+                else:
+                    file_params.pop("pageToken", None)
+                url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
+                data = self._fetch_json(url, cancel_event=cancel_event)
+                yield data.get("files", [])
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    break
+
+    def scan_roots_metadata(
+        self,
+        roots: Sequence[tuple[str, str]],
+        *,
+        folder_graph: dict[str, tuple[str, tuple[str, ...]]] | None = None,
+        external_roots: set[str] | None = None,
+        excluded_root_ids: AbstractSet[str] | None = None,
+        start_page_token: str | None = None,
+        include_full_rows: bool = False,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> tuple[str, list[Any], dict[str, tuple[str, str]]]:
+        """Scans all roots in one shared pass, returning (start_page_token, items, folder_map)."""
+        _check_cancelled(cancel_event)
+        deduped = self._dedupe_roots(roots)
+        if start_page_token is None:
+            start_page_token = self.get_start_page_token(cancel_event=cancel_event)
+        if not deduped:
+            return (start_page_token, [], {})
+
+        folder_map, external_folder_ids = self.build_roots_folder_map(
+            deduped,
+            folder_graph=folder_graph,
+            external_roots=external_roots,
+            excluded_root_ids=excluded_root_ids,
+            cancel_event=cancel_event,
+        )
+
+        items: list[Any] = []
+        seen_file_ids: set[str] = set()
+        total_size = 0
+
+        for page_files in self._iter_root_file_pages(
+            folder_map,
+            external_folder_ids,
+            include_full_rows=include_full_rows,
+            cancel_event=cancel_event,
+        ):
+            page_added = 0
+            for item in page_files:
+                item_id = item.get("id")
+                if not item_id or item_id in seen_file_ids:
+                    continue
+                if include_full_rows:
+                    row = self._parse_file_row_from_map(item, folder_map)
+                    if row is None:
+                        continue
+                    seen_file_ids.add(item_id)
+                    items.append(row)
+                    total_size += row[4]
+                    page_added += 1
+                else:
+                    parents = item.get("parents", [])
+                    pid = parents[0] if parents else None
+                    if not pid or pid not in folder_map:
+                        continue
+                    seen_file_ids.add(item_id)
+                    item_name = item.get("name", "Untitled")
+                    items.append((f"{folder_map[pid][1]}\\{item_name}", item_id))
+                    page_added += 1
+
+            if page_added and progress_cb is not None:
+                try:
+                    progress_cb(len(items), total_size)
+                except Exception:
+                    pass
+
+        return (start_page_token, items, folder_map)
 
     def list_folder_virtual_files(
         self,
@@ -879,51 +1914,11 @@ class GoogleDriveIndexer:
         headers: dict[str, str] | None = None,
     ) -> list[tuple[str, str]]:
         """Lists live (virtual_path, file_id) pairs under root_folder_id, failing closed on errors."""
-        if headers is None:
-            token = self.auth.get_access_token()
-            headers = {"Authorization": f"Bearer {token}"}
-
-        folder_paths = self._discover_folder_paths(root_folder_id, target_virtual_name, headers)
-
-        if len(folder_paths) <= 150:
-            folder_ids = list(folder_paths.keys())
-            queries = [
-                f"({' or '.join(f'{chr(39)}{fid}{chr(39)} in parents' for fid in folder_ids[i:i + 25])}) "
-                "and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
-                for i in range(0, len(folder_ids), 25)
-            ]
-        else:
-            queries = ["trashed = false and mimeType != 'application/vnd.google-apps.folder'"]
-
-        results: list[tuple[str, str]] = []
-        for query in queries:
-            file_params = {
-                "q": query,
-                "pageSize": "1000",
-                "fields": "nextPageToken,files(id,name,parents)",
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
-            }
-            page_token = None
-
-            while True:
-                if page_token:
-                    file_params["pageToken"] = page_token
-                url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
-                data = self._fetch_json(url, headers)
-
-                for item in data.get("files", []):
-                    parents = item.get("parents", [])
-                    pid = parents[0] if parents else None
-                    if pid and pid in folder_paths:
-                        item_name = item.get("name", "Untitled")
-                        results.append((f"{folder_paths[pid]}\\{item_name}", item["id"]))
-
-                page_token = data.get("nextPageToken")
-                if not page_token:
-                    break
-
-        return results
+        del headers
+        _token, items, _folder_map = self.scan_roots_metadata(
+            [(root_folder_id, target_virtual_name)], include_full_rows=False
+        )
+        return items
 
     def detect_conflicts(self, root_folder_id: str, target_virtual_name: str, limit: int = 10) -> list[str]:
         """Checks for conflicting virtual paths between root_folder_id and existing indexed files.
@@ -969,6 +1964,8 @@ class GoogleDriveIndexer:
 
     def remove_folder_index(self, root_folder_id: str) -> None:
         """Removes all indexed files and sync state for a specific root folder."""
+        if not self.db_path.is_file():
+            return
         with open_gdrive_db(self.db_path) as conn:
             conn.execute(
                 "DELETE FROM files WHERE root_folder_id = ? OR folder_id = ?",
@@ -1023,10 +2020,12 @@ class GoogleDriveIndexer:
         folder_id: str,
         folder_paths: dict[str, str],
         root_folder_id: str,
-        headers: dict[str, str],
+        headers: dict[str, str] | None = None,
+        *,
+        cancel_event: threading.Event | None = None,
     ) -> list[tuple[Any, ...]]:
         """Fetches live non-folder files directly inside folder_id."""
-        params = {
+        params: dict[str, Any] = {
             "q": f"'{folder_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
             "pageSize": "1000",
             "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime,createdTime)",
@@ -1036,10 +2035,13 @@ class GoogleDriveIndexer:
         rows: list[tuple[Any, ...]] = []
         page_token = None
         while True:
+            _check_cancelled(cancel_event)
             if page_token:
                 params["pageToken"] = page_token
+            else:
+                params.pop("pageToken", None)
             url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(params)}"
-            data = self._fetch_json(url, headers)
+            data = self._fetch_json(url, headers, cancel_event=cancel_event)
             for item in data.get("files", []):
                 row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
                 if row:
@@ -1049,6 +2051,173 @@ class GoogleDriveIndexer:
                 break
         return rows
 
+    def write_indexed_rows(
+        self,
+        roots: Sequence[tuple[str, str]],
+        rows: Sequence[tuple[Any, ...]],
+        start_page_token: str,
+        folder_map: dict[str, tuple[str, str]] | None = None,
+        *,
+        commit_batch_size: int = 5000,
+    ) -> int:
+        """Writes pre-fetched FileRow tuples for roots in batched commits, pruning stale rows."""
+        deduped = self._dedupe_roots(roots)
+        if not deduped:
+            return 0
+
+        self._ensure_db_initialized()
+        incoming_root_ids = {root_id for root_id, _vname in deduped}
+        filtered_rows = [row for row in rows if len(row) >= 13 and row[12] in incoming_root_ids]
+
+        seen_ids_by_root: dict[str, set[str]] = {root_id: set() for root_id, _vname in deduped}
+        folder_paths_by_root: dict[str, dict[str, str]] = {
+            root_id: {root_id: vname} for root_id, vname in deduped
+        }
+        if folder_map:
+            for fid, (rid, vpath) in folder_map.items():
+                if rid in folder_paths_by_root:
+                    folder_paths_by_root[rid][fid] = vpath
+
+        for row in filtered_rows:
+            rid = row[12]
+            seen_ids_by_root[rid].add(row[0])
+            folder_paths_by_root[rid].setdefault(row[1], "")
+
+        iso_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        batch_size = max(1, commit_batch_size)
+
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        with contextlib.closing(conn):
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA synchronous = NORMAL")
+
+            for i in range(0, len(filtered_rows), batch_size):
+                conn.executemany(self._UPSERT_FILES_SQL, filtered_rows[i:i + batch_size])
+                conn.commit()
+
+            state_updates: list[tuple[str, str]] = []
+            for root_id, vname in deduped:
+                self._prune_stale_rows(
+                    conn,
+                    root_id,
+                    vname,
+                    folder_paths_by_root[root_id],
+                    seen_ids_by_root[root_id],
+                )
+                state_updates.append((f"last_sync_{root_id}", iso_now))
+                state_updates.append((f"changes_token_{root_id}", start_page_token))
+
+            conn.executemany("INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)", state_updates)
+            conn.commit()
+
+        return len(filtered_rows)
+
+    def index_folders_batch(
+        self,
+        roots: Sequence[tuple[str, str]],
+        *,
+        folder_graph: dict[str, tuple[str, tuple[str, ...]]] | None = None,
+        external_roots: set[str] | None = None,
+        excluded_root_ids: AbstractSet[str] | None = None,
+        start_page_token: str | None = None,
+        cancel_event: threading.Event | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+        commit_batch_size: int = 5000,
+    ) -> int:
+        """Streams a single-sweep batch index for multiple roots using one persistent SQLite connection."""
+        deduped = self._dedupe_roots(roots)
+        if not deduped:
+            return 0
+
+        _check_cancelled(cancel_event)
+        self._ensure_db_initialized()
+        start_sync_time = datetime.now(timezone.utc)
+
+        # Capture the changes token before scanning so mid-scan mutations replay on next sync
+        if start_page_token is None:
+            start_page_token = self.get_start_page_token(cancel_event=cancel_event)
+        folder_map, external_folder_ids = self.build_roots_folder_map(
+            deduped,
+            folder_graph=folder_graph,
+            external_roots=external_roots,
+            excluded_root_ids=excluded_root_ids,
+            cancel_event=cancel_event,
+        )
+
+        folder_paths_by_root: dict[str, dict[str, str]] = {
+            root_id: {root_id: vname} for root_id, vname in deduped
+        }
+        for fid, (rid, vpath) in folder_map.items():
+            if rid in folder_paths_by_root:
+                folder_paths_by_root[rid][fid] = vpath
+
+        seen_ids_by_root: dict[str, set[str]] = {root_id: set() for root_id, _vname in deduped}
+        seen_file_ids: set[str] = set()
+        pending_rows: list[tuple[Any, ...]] = []
+        total_indexed = 0
+        total_size = 0
+        batch_size = max(1, commit_batch_size)
+
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        with contextlib.closing(conn):
+            conn.execute("PRAGMA busy_timeout = 30000")
+            conn.execute("PRAGMA synchronous = NORMAL")
+
+            for page_files in self._iter_root_file_pages(
+                folder_map,
+                external_folder_ids,
+                include_full_rows=True,
+                cancel_event=cancel_event,
+            ):
+                page_added = 0
+                for item in page_files:
+                    item_id = item.get("id")
+                    if not item_id or item_id in seen_file_ids:
+                        continue
+                    row = self._parse_file_row_from_map(item, folder_map)
+                    if row is None:
+                        continue
+                    seen_file_ids.add(item_id)
+                    seen_ids_by_root[row[12]].add(item_id)
+                    pending_rows.append(row)
+                    total_indexed += 1
+                    total_size += row[4]
+                    page_added += 1
+
+                if len(pending_rows) >= batch_size:
+                    conn.executemany(self._UPSERT_FILES_SQL, pending_rows)
+                    conn.commit()
+                    pending_rows.clear()
+
+                if page_added and progress_cb is not None:
+                    try:
+                        progress_cb(total_indexed, total_size)
+                    except Exception:
+                        pass
+
+            if pending_rows:
+                conn.executemany(self._UPSERT_FILES_SQL, pending_rows)
+                conn.commit()
+                pending_rows.clear()
+
+            iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+            state_updates: list[tuple[str, str]] = []
+            for root_id, vname in deduped:
+                self._prune_stale_rows(
+                    conn,
+                    root_id,
+                    vname,
+                    folder_paths_by_root[root_id],
+                    seen_ids_by_root[root_id],
+                )
+                state_updates.append((f"last_sync_{root_id}", iso_now))
+                state_updates.append((f"changes_token_{root_id}", start_page_token))
+
+            conn.executemany("INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)", state_updates)
+            conn.commit()
+
+        return total_indexed
+
     def index_folder(
         self,
         root_folder_id: str,
@@ -1056,83 +2225,322 @@ class GoogleDriveIndexer:
         progress_callback: Callable[[int, int], None] | None = None
     ) -> int:
         """Fast batch indexing of Google Drive folder hierarchy and audio metadata."""
-        start_sync_time = datetime.now(timezone.utc)
-        token = self.auth.get_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
+        return self.index_folders_batch(
+            [(root_folder_id, virtual_root_name)],
+            progress_cb=progress_callback,
+        )
 
-        # Capture the changes token before scanning so changes made mid-scan replay next sync
-        start_page_token = self._get_changes_start_token(headers)
+    def has_drive_changes(
+        self,
+        page_token: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bool, str | None]:
+        """Lightweight fail-closed check for whether any Drive changes occurred since page_token."""
+        _check_cancelled(cancel_event)
+        params = {
+            "pageToken": page_token,
+            "pageSize": "1",
+            "fields": "nextPageToken,newStartPageToken,changes(fileId)",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+            "includeRemoved": "true",
+        }
+        url = f"https://www.googleapis.com/drive/v3/changes?{urllib.parse.urlencode(params)}"
+        try:
+            data = self._fetch_json(url, cancel_event=cancel_event)
+        except urllib.error.HTTPError as err:
+            if err.code == 410:
+                return (True, None)
+            raise
 
-        # Step 1: Rapidly discover all folders
-        folder_paths = self._discover_folder_paths(root_folder_id, virtual_root_name, headers)
+        if not data.get("changes") and not data.get("nextPageToken") and "newStartPageToken" in data:
+            return (False, str(data["newStartPageToken"]))
+        return (True, None)
 
-        # Step 2: Query scoped by parents for small/medium trees, else full Drive sweep
-        total_indexed = 0
-        total_size = 0
-        seen_ids: set[str] = set()
+    def sync_changes_batch(
+        self,
+        roots: Sequence[tuple[str, str]],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
+        """Incrementally syncs multiple roots by grouping identical changes tokens into one API poll."""
+        deduped = self._dedupe_roots(roots)
+        if not deduped:
+            return 0
 
-        if len(folder_paths) <= 150:
-            folder_ids = list(folder_paths.keys())
-            queries = [
-                f"({' or '.join(f'{chr(39)}{fid}{chr(39)} in parents' for fid in folder_ids[i:i + 25])}) "
-                "and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
-                for i in range(0, len(folder_ids), 25)
-            ]
-        else:
-            queries = ["trashed = false and mimeType != 'application/vnd.google-apps.folder'"]
+        _check_cancelled(cancel_event)
+        self._ensure_db_initialized()
 
-        for query in queries:
-            file_params = {
-                "q": query,
-                "pageSize": "1000",
-                "fields": "nextPageToken,files(id,name,parents,size,mimeType,modifiedTime,createdTime)",
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
-            }
-            page_token = None
-
-            while True:
-                if page_token:
-                    file_params["pageToken"] = page_token
-                url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
-                data = self._fetch_json(url, headers)
-
-                batch_rows = []
-                for item in data.get("files", []):
-                    row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
-                    if row:
-                        batch_rows.append(row)
-                        seen_ids.add(row[0])
-                        total_size += row[4]
-
-                if batch_rows:
-                    with open_gdrive_db(self.db_path) as conn:
-                        conn.executemany(self._UPSERT_FILES_SQL, batch_rows)
-                    total_indexed += len(batch_rows)
-
-                    if progress_callback:
-                        try:
-                            progress_callback(total_indexed, total_size)
-                        except Exception:
-                            pass
-
-                page_token = data.get("nextPageToken")
-                if not page_token:
-                    break
-
-        # Prune files removed or moved out since the previous scan and record sync state
-        iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        tokens_by_root: dict[str, str | None] = {}
         with open_gdrive_db(self.db_path) as conn:
-            self._prune_stale_rows(conn, root_folder_id, virtual_root_name, folder_paths, seen_ids)
-            conn.executemany(
-                "INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)",
-                [
-                    (f"last_sync_{root_folder_id}", iso_now),
-                    (f"changes_token_{root_folder_id}", start_page_token),
-                ],
+            for root_id, _vname in deduped:
+                row = conn.execute(
+                    "SELECT val FROM sync_state WHERE key = ?",
+                    (f"changes_token_{root_id}",),
+                ).fetchone()
+                tokens_by_root[root_id] = row[0] if row else None
+
+        uninitialized_roots: list[tuple[str, str]] = []
+        token_groups: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+        for root_id, vname in deduped:
+            tok = tokens_by_root.get(root_id)
+            if not tok:
+                uninitialized_roots.append((root_id, vname))
+            else:
+                token_groups[tok].append((root_id, vname))
+
+        all_synced_root_ids = {rid for rid, _vname in deduped}
+        total_changed = 0
+        expired_roots: list[tuple[str, str]] = []
+
+        # Poll ALL initialized token groups FIRST before any folder_graph fetch or full batch index
+        if token_groups:
+            initialized_roots = [pair for grp in token_groups.values() for pair in grp]
+            initialized_root_ids = {rid for rid, _vname in initialized_roots}
+            polled_groups: list[tuple[set[str], list[tuple[str, str]], list[dict[str, Any]], str | None]] = []
+            candidate_removed_roots: set[str] = set()
+            any_changes = False
+
+            for changes_token, group_roots in token_groups.items():
+                _check_cancelled(cancel_event)
+                group_root_ids = {rid for rid, _vname in group_roots}
+                params: dict[str, Any] = {
+                    "pageToken": changes_token,
+                    "pageSize": "1000",
+                    "fields": (
+                        "nextPageToken,newStartPageToken,"
+                        "changes(fileId,removed,file(id,name,parents,size,mimeType,modifiedTime,createdTime,trashed))"
+                    ),
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                    "includeRemoved": "true",
+                }
+
+                group_changes: list[dict[str, Any]] = []
+                new_start_token: str | None = None
+                token_expired = False
+                page_token: str | None = changes_token
+
+                while page_token:
+                    _check_cancelled(cancel_event)
+                    params["pageToken"] = page_token
+                    url = f"https://www.googleapis.com/drive/v3/changes?{urllib.parse.urlencode(params)}"
+                    try:
+                        data = self._fetch_json(url, cancel_event=cancel_event)
+                    except urllib.error.HTTPError as err:
+                        if err.code == 410:
+                            token_expired = True
+                            break
+                        raise
+
+                    for change in data.get("changes", []):
+                        file_id = change.get("fileId")
+                        if not file_id:
+                            continue
+                        any_changes = True
+                        item = change.get("file") or {}
+                        if (change.get("removed") or item.get("trashed")) and file_id in initialized_root_ids:
+                            candidate_removed_roots.add(file_id)
+                        group_changes.append(change)
+
+                    if "newStartPageToken" in data:
+                        new_start_token = str(data["newStartPageToken"])
+                        break
+                    page_token = data.get("nextPageToken")
+
+                if token_expired:
+                    expired_roots.extend(group_roots)
+                else:
+                    polled_groups.append((group_root_ids, group_roots, group_changes, new_start_token))
+
+            removed_roots: set[str] = set()
+            full_folder_map: dict[str, tuple[str, str]] = {}
+            if any_changes:
+                # Fetch a fresh folder graph AFTER polling changes.list so moves/removals are never missed
+                self._folders_cache = None
+                folder_graph = self.fetch_folder_graph(cancel_event=cancel_event)
+                removed_roots = {rid for rid in candidate_removed_roots if rid not in folder_graph}
+                full_folder_map, _ext = self.build_roots_folder_map(
+                    deduped,
+                    folder_graph=folder_graph,
+                    removed_roots=removed_roots,
+                    excluded_root_ids=all_synced_root_ids,
+                    cancel_event=cancel_event,
+                )
+
+            start_sync_time = datetime.now(timezone.utc)
+            iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            with contextlib.closing(conn):
+                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute("CREATE TEMP TABLE IF NOT EXISTS _batch_roots (root_id TEXT PRIMARY KEY)")
+
+                if expired_roots:
+                    conn.executemany(
+                        "DELETE FROM sync_state WHERE key = ?",
+                        [(f"changes_token_{rid}",) for rid, _vname in expired_roots],
+                    )
+                    conn.commit()
+
+                for group_root_ids, _group_roots, group_changes, new_start_token in polled_groups:
+                    _check_cancelled(cancel_event)
+                    upsert_rows: list[tuple[Any, ...]] = []
+                    delete_ids: list[tuple[str]] = []
+                    moved_out_ids: list[tuple[str]] = []
+                    changed_folders: set[str] = set()
+                    folder_changed = bool(group_root_ids & removed_roots)
+
+                    for change in group_changes:
+                        file_id = change.get("fileId")
+                        if not file_id:
+                            continue
+
+                        item = change.get("file") or {}
+                        if change.get("removed") or item.get("trashed"):
+                            delete_ids.append((file_id,))
+                            folder_changed = True
+                            continue
+
+                        if item.get("mimeType") == "application/vnd.google-apps.folder":
+                            folder_changed = True
+                            if file_id in full_folder_map:
+                                changed_folders.add(file_id)
+                            continue
+
+                        row = self._parse_file_row_from_map(item, full_folder_map)
+                        if row is not None:
+                            upsert_rows.append(row)
+                        else:
+                            moved_out_ids.append((file_id,))
+
+                    if changed_folders:
+                        fetched_folders: set[str] = set()
+                        folder_paths_by_root: dict[str, dict[str, str]] = collections.defaultdict(dict)
+                        for fid, (rid, vpath) in full_folder_map.items():
+                            folder_paths_by_root[rid][fid] = vpath
+
+                        def _has_rows_for_root(fid: str, expected_root_id: str) -> bool:
+                            return conn.execute(
+                                "SELECT 1 FROM files WHERE folder_id = ? AND root_folder_id = ? LIMIT 1",
+                                (fid, expected_root_id),
+                            ).fetchone() is not None
+
+                        def _has_any_rows(fid: str) -> bool:
+                            return conn.execute(
+                                "SELECT 1 FROM files WHERE folder_id = ? LIMIT 1",
+                                (fid,),
+                            ).fetchone() is not None
+
+                        for cfid in changed_folders:
+                            crid, cvpath = full_folder_map[cfid]
+                            if cfid in fetched_folders or _has_rows_for_root(cfid, crid):
+                                continue
+                            # If rows already exist under another synced root, reconciliation updates root_folder_id
+                            if _has_any_rows(cfid):
+                                continue
+                            prefix = f"{cvpath}\\"
+                            root_fpaths = folder_paths_by_root[crid]
+                            targets = [cfid] + [
+                                dfid for dfid, dvpath in root_fpaths.items()
+                                if dfid not in fetched_folders
+                                and dvpath.startswith(prefix)
+                                and not _has_any_rows(dfid)
+                            ]
+                            for target_fid in targets:
+                                if target_fid not in fetched_folders:
+                                    fetched_folders.add(target_fid)
+                                    upsert_rows.extend(
+                                        self._fetch_folder_files(
+                                            target_fid, root_fpaths, crid, cancel_event=cancel_event
+                                        )
+                                    )
+
+                    conn.execute("DELETE FROM _batch_roots")
+                    conn.executemany(
+                        "INSERT INTO _batch_roots (root_id) VALUES (?)",
+                        [(rid,) for rid in group_root_ids],
+                    )
+
+                    changed_count = len(upsert_rows)
+                    if upsert_rows:
+                        for i in range(0, len(upsert_rows), 5000):
+                            conn.executemany(self._UPSERT_FILES_SQL, upsert_rows[i:i + 5000])
+                    if delete_ids:
+                        cursor = conn.executemany("DELETE FROM files WHERE file_id = ?", delete_ids)
+                        changed_count += max(cursor.rowcount, 0)
+                    if moved_out_ids:
+                        cursor = conn.executemany(
+                            "DELETE FROM files WHERE file_id = ? AND root_folder_id IN (SELECT root_id FROM _batch_roots)",
+                            moved_out_ids,
+                        )
+                        changed_count += max(cursor.rowcount, 0)
+
+                    if folder_changed:
+                        pruned_ids: list[tuple[str]] = []
+                        relocated_rows: list[tuple[str, str, str]] = []
+                        reconcile_roots = group_root_ids | (all_synced_root_ids if changed_folders else set())
+                        conn.execute("DELETE FROM _batch_roots")
+                        conn.executemany(
+                            "INSERT INTO _batch_roots (root_id) VALUES (?)",
+                            [(rid,) for rid in reconcile_roots],
+                        )
+                        for fid, folder_id, vpath, name, cur_root_id in conn.execute(
+                            "SELECT file_id, folder_id, virtual_path, name, root_folder_id FROM files "
+                            "WHERE root_folder_id IN (SELECT root_id FROM _batch_roots)"
+                        ):
+                            entry = full_folder_map.get(folder_id)
+                            if entry is None:
+                                pruned_ids.append((fid,))
+                            else:
+                                new_root_id, parent_vpath = entry
+                                expected_vpath = f"{parent_vpath}\\{name}"
+                                if vpath != expected_vpath or cur_root_id != new_root_id:
+                                    relocated_rows.append((expected_vpath, new_root_id, fid))
+
+                        if pruned_ids:
+                            conn.executemany("DELETE FROM files WHERE file_id = ?", pruned_ids)
+                            changed_count += len(pruned_ids)
+                        if relocated_rows:
+                            conn.executemany(
+                                "UPDATE files SET virtual_path = ?, root_folder_id = ? WHERE file_id = ?",
+                                relocated_rows,
+                            )
+                            changed_count += len(relocated_rows)
+
+                    group_removed = group_root_ids & removed_roots
+                    if group_removed:
+                        cursor = conn.executemany(
+                            "DELETE FROM files WHERE root_folder_id = ? OR folder_id = ?",
+                            [(rid, rid) for rid in group_removed],
+                        )
+                        changed_count += max(cursor.rowcount, 0)
+
+                    state_updates: list[tuple[str, str]] = []
+                    for rid in group_root_ids:
+                        state_updates.append((f"last_sync_{rid}", iso_now))
+                        if new_start_token:
+                            state_updates.append((f"changes_token_{rid}", new_start_token))
+                    conn.executemany("INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)", state_updates)
+                    conn.commit()
+                    total_changed += changed_count
+
+        roots_to_reindex = uninitialized_roots + expired_roots
+        if roots_to_reindex:
+            # Capture startPageToken strictly BEFORE fetching a fresh folder_graph; enforce all root boundaries
+            self._folders_cache = None
+            reindex_start_token = self.get_start_page_token(cancel_event=cancel_event)
+            total_changed += self.index_folders_batch(
+                roots_to_reindex,
+                folder_graph=None,
+                excluded_root_ids=all_synced_root_ids,
+                start_page_token=reindex_start_token,
+                cancel_event=cancel_event,
             )
 
-        return total_indexed
+        return total_changed
 
     def sync_recent_changes(
         self,
@@ -1140,148 +2548,7 @@ class GoogleDriveIndexer:
         virtual_root_name: str = "Cloud"
     ) -> int:
         """Incrementally syncs added, modified, moved, or deleted files via the Drive changes feed."""
-        sync_key = f"last_sync_{root_folder_id}"
-        token_key = f"changes_token_{root_folder_id}"
-
-        with open_gdrive_db(self.db_path) as conn:
-            row = conn.execute("SELECT val FROM sync_state WHERE key = ?", (token_key,)).fetchone()
-            changes_token = row[0] if row else None
-
-        if not changes_token:
-            return self.index_folder(root_folder_id, virtual_root_name)
-
-        start_sync_time = datetime.now(timezone.utc)
-        token = self.auth.get_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
-
-        folder_paths = self._discover_folder_paths(root_folder_id, virtual_root_name, headers)
-
-        params = {
-            "pageToken": changes_token,
-            "pageSize": "1000",
-            "fields": (
-                "nextPageToken,newStartPageToken,"
-                "changes(fileId,removed,file(id,name,parents,size,mimeType,modifiedTime,createdTime,trashed))"
-            ),
-            "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true",
-            "includeRemoved": "true",
-        }
-
-        upsert_rows: list[tuple[Any, ...]] = []
-        delete_ids: list[tuple[str]] = []
-        moved_out_ids: list[tuple[str, str]] = []
-        changed_folders: set[str] = set()
-        folder_changed = False
-        new_start_token: str | None = None
-        page_token: str | None = changes_token
-
-        while page_token:
-            params["pageToken"] = page_token
-            url = f"https://www.googleapis.com/drive/v3/changes?{urllib.parse.urlencode(params)}"
-            try:
-                data = self._fetch_json(url, headers)
-            except urllib.error.HTTPError as err:
-                if err.code == 410:
-                    with open_gdrive_db(self.db_path) as conn:
-                        conn.execute("DELETE FROM sync_state WHERE key = ?", (token_key,))
-                    return self.index_folder(root_folder_id, virtual_root_name)
-                raise
-
-            for change in data.get("changes", []):
-                file_id = change.get("fileId")
-                if not file_id:
-                    continue
-
-                item = change.get("file") or {}
-                if change.get("removed") or item.get("trashed"):
-                    delete_ids.append((file_id,))
-                    folder_changed = True
-                    continue
-
-                if item.get("mimeType") == "application/vnd.google-apps.folder":
-                    folder_changed = True
-                    if file_id in folder_paths:
-                        changed_folders.add(file_id)
-                    continue
-
-                row = self._parse_file_row(item, folder_paths, root_folder_id=root_folder_id)
-                if row:
-                    upsert_rows.append(row)
-                else:
-                    moved_out_ids.append((file_id, root_folder_id))
-
-            if "newStartPageToken" in data:
-                new_start_token = str(data["newStartPageToken"])
-                break
-            page_token = data.get("nextPageToken")
-
-        if changed_folders:
-            fetched_folders: set[str] = set()
-            with open_gdrive_db(self.db_path) as conn:
-                def _has_rows(fid: str) -> bool:
-                    return conn.execute(
-                        "SELECT 1 FROM files WHERE folder_id = ? LIMIT 1", (fid,)
-                    ).fetchone() is not None
-
-                for cfid in changed_folders:
-                    if cfid in fetched_folders or _has_rows(cfid):
-                        continue
-                    prefix = f"{folder_paths[cfid]}\\"
-                    targets = [cfid] + [
-                        dfid for dfid, dvpath in folder_paths.items()
-                        if dfid not in fetched_folders and dvpath.startswith(prefix) and not _has_rows(dfid)
-                    ]
-                    for target_fid in targets:
-                        if target_fid not in fetched_folders:
-                            fetched_folders.add(target_fid)
-                            upsert_rows.extend(
-                                self._fetch_folder_files(target_fid, folder_paths, root_folder_id, headers)
-                            )
-
-        iso_now = start_sync_time.strftime("%Y-%m-%dT%H:%M:%SZ")
-        changed_count = len(upsert_rows)
-
-        with open_gdrive_db(self.db_path) as conn:
-            if upsert_rows:
-                conn.executemany(self._UPSERT_FILES_SQL, upsert_rows)
-            if delete_ids:
-                cursor = conn.executemany("DELETE FROM files WHERE file_id = ?", delete_ids)
-                changed_count += max(cursor.rowcount, 0)
-            if moved_out_ids:
-                cursor = conn.executemany(
-                    "DELETE FROM files WHERE file_id = ? AND root_folder_id = ?", moved_out_ids
-                )
-                changed_count += max(cursor.rowcount, 0)
-
-            if folder_changed:
-                pruned_ids: list[tuple[str]] = []
-                renamed_rows: list[tuple[str, str]] = []
-                for fid, folder_id, vpath, name in conn.execute(
-                    "SELECT file_id, folder_id, virtual_path, name FROM files WHERE root_folder_id = ?",
-                    (root_folder_id,),
-                ).fetchall():
-                    parent_vpath = folder_paths.get(folder_id)
-                    if parent_vpath is None:
-                        pruned_ids.append((fid,))
-                    else:
-                        expected_vpath = f"{parent_vpath}\\{name}"
-                        if vpath != expected_vpath:
-                            renamed_rows.append((expected_vpath, fid))
-
-                if pruned_ids:
-                    conn.executemany("DELETE FROM files WHERE file_id = ?", pruned_ids)
-                    changed_count += len(pruned_ids)
-                if renamed_rows:
-                    conn.executemany("UPDATE files SET virtual_path = ? WHERE file_id = ?", renamed_rows)
-                    changed_count += len(renamed_rows)
-
-            updates = [(sync_key, iso_now)]
-            if new_start_token:
-                updates.append((token_key, new_start_token))
-            conn.executemany("INSERT OR REPLACE INTO sync_state (key, val) VALUES (?, ?)", updates)
-
-        return changed_count
+        return self.sync_changes_batch([(root_folder_id, virtual_root_name)])
 
     @staticmethod
     def _infer_metadata(name: str, size: int) -> tuple[int | None, int, int | None, int | None, int | None]:
