@@ -137,6 +137,7 @@ class ServerConnection(Connection):
 class PeerConnection(Connection):
     init: PeerInit | None = None
     pierce_token: int | None = None
+    local_addr: Address | None = None
     has_post_init_activity: bool = False
 
 
@@ -412,6 +413,7 @@ class NetworkThread(Thread):
         self._indirect_token_init_msgs = {}
         self._username_init_msgs: dict[tuple[ConnectionType, str], PeerInit] = {}
         self._user_addresses = {}
+        self._allowed_local_addresses: set[Address] = set()
         self._allowed_message_responses = defaultdict(set)
         self._should_process_queue = False
         self._want_abort = False
@@ -437,6 +439,7 @@ class NetworkThread(Thread):
         self._child_peers = {}
         self._branch_level = 0
         self._branch_root = None
+        self._last_search_request_time = None
         self._is_server_parent = False
         self._distrib_parent_min_speed = 0
         self._distrib_parent_speed_ratio = 1
@@ -618,7 +621,7 @@ class NetworkThread(Thread):
         # No direct connection was established, give up
         events.emit_main_thread(
             "peer-connection-error", username=username, conn_type=conn_type,
-            msgs=init.outgoing_msgs[:], is_offline=False
+            msgs=init.outgoing_msgs[:], is_offline=(self._server_conn is None)
         )
         init.outgoing_msgs.clear()
         self._username_init_msgs.pop((conn_type, username), None)
@@ -1035,9 +1038,13 @@ class NetworkThread(Thread):
         conn_type = init.conn_type
         username = init.target_username
         addr = conn.addr
+        local_addr = conn.local_addr
         is_connection_replaced = (init.sock is not sock)
 
         log.add_conn("Removed connection of type %s to user %s, address %s", (conn_type, username, addr))
+
+        if local_addr is not None:
+            self._allowed_local_addresses.discard(local_addr)
 
         if not is_connection_replaced:
             init.sock = None
@@ -1168,6 +1175,14 @@ class NetworkThread(Thread):
                     speed=file_upload.speed
                 )
                 file_upload.speed = 0
+
+        if (self._parent is not None and self._last_search_request_time is not None
+                and (current_time - self._last_search_request_time) > self.CONNECTION_MAX_IDLE):
+            log.add_conn(
+                "Removing parent %s due to not receiving search requests from them for %s seconds",
+                (self._parent.username, self.CONNECTION_MAX_IDLE)
+            )
+            inactive_conns.add(self._conns[self._parent.sock])
 
         if inactive_conns:
             for conn in inactive_conns:
@@ -1633,6 +1648,7 @@ class NetworkThread(Thread):
         self._potential_parents.clear()
         self._branch_level = 0
         self._branch_root = None
+        self._last_search_request_time = None
         self._is_server_parent = False
         self._distrib_parent_min_speed = 0
         self._distrib_parent_speed_ratio = 1
@@ -1648,6 +1664,7 @@ class NetworkThread(Thread):
         self._pending_peer_conns.clear()
         self._pending_init_msgs.clear()
         self._username_init_msgs.clear()
+        self._allowed_local_addresses.clear()
         self._allowed_message_responses.clear()
 
         # Reset connection stats
@@ -1736,6 +1753,14 @@ class NetworkThread(Thread):
             username = msg.target_username
             conn_type = msg.conn_type
             addr = conn.addr
+
+            if username == self._login_username:
+                if addr not in self._allowed_local_addresses:
+                    log.add_conn("Rejected incoming direct connection from address %s "
+                                 "due to spoofed username: %r", (addr, username))
+                    return None
+
+                self._allowed_local_addresses.discard(addr)
 
             if (not 0 < msg.target_username_size <= self.MAX_ACCEPTED_USERNAME_SIZE
                     or username == SERVER_USERNAME or not username.isprintable()):
@@ -1878,9 +1903,10 @@ class NetworkThread(Thread):
             self._pending_peer_conns[init] = (addr, pierce_token)
             return
 
+        username = init.target_username
         self._pending_peer_conns.pop(init, None)
 
-        if pierce_token is None:
+        if pierce_token is None and username != self._login_username:
             # Send an indirect connection request to the user as well. Note that we
             # deviate from SoulseekQt's behavior intentionally. It sends the indirect
             # connection request (ConnectToPeer) at the same time as the user address
@@ -1895,11 +1921,11 @@ class NetworkThread(Thread):
 
         if addr.port <= 0 or addr.port > 65535:
             log.add_conn("Skipping direct connection attempt of type %s to user %s "
-                         "due to invalid address %s", (init.conn_type, init.target_username, addr))
+                         "due to invalid address %s", (init.conn_type, username, addr))
             return
 
         log.add_conn("Attempting direct connection of type %s to user %s, address %s",
-                     (init.conn_type, init.target_username, addr))
+                     (init.conn_type, username, addr))
 
         sock = socket(AF_INET, SOCK_STREAM)
         io_events = EVENT_READ | EVENT_WRITE
@@ -1923,6 +1949,10 @@ class NetworkThread(Thread):
             self._connect_error(error, conn)
             self._close_socket(sock)
             return
+
+        if username == self._login_username:
+            conn.local_addr = Address(*sock.getsockname())
+            self._allowed_local_addresses.add(conn.local_addr)
 
         init.sock = sock
         self._conns[sock] = conn
@@ -2426,6 +2456,7 @@ class NetworkThread(Thread):
         self._parent = None
         self._branch_level = 0
         self._branch_root = self._login_username
+        self._last_search_request_time = None
 
         log.add_conn("We have no parent, requesting a new one")
 
@@ -2543,6 +2574,7 @@ class NetworkThread(Thread):
                 return False
 
             if parent_status == ParentStatus.ACCEPTED:
+                self._last_search_request_time = time.monotonic()
                 self._send_message_to_child_peers(msg, msg_content)
                 self._emit_network_message_event(msg)
 
@@ -2563,6 +2595,7 @@ class NetworkThread(Thread):
                 return False
 
             if parent_status == ParentStatus.ACCEPTED:
+                self._last_search_request_time = time.monotonic()
                 self._send_message_to_child_peers(unpacked_msg, msg.distrib_message)
                 self._emit_network_message_event(unpacked_msg)
 
