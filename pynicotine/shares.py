@@ -31,7 +31,7 @@ from os import (
 )
 from stat import FILE_ATTRIBUTE_HIDDEN
 from struct import Struct
-from threading import Thread
+from threading import Lock, Thread, local as thread_local
 from typing import Literal, NoReturn, TypeAlias
 
 from pynicotine import rename_process
@@ -268,7 +268,7 @@ class Scanner:
                  "files", "streams", "mtimes", "word_index", "processed_share_names",
                  "processed_share_paths", "current_file_index", "current_folder_count",
                  "lowercase_paths", "share_filters", "file_filter_regex", "folder_filter_regex",
-                 "num_previous_folders", "gdrive_key_path", "_gdrive_indexer")
+                 "num_previous_folders", "gdrive_key_path", "_gdrive_indexer", "_gdrive_synced")
 
     def __init__(self, writer, share_groups, share_db_paths: dict[str, str], init: bool = False, rescan: bool = True,
                  rebuild: bool = False, reveal_buddy_shares: bool = False, reveal_trusted_shares: bool = False,
@@ -287,6 +287,7 @@ class Scanner:
         self.share_filters = share_filters
         self.gdrive_key_path = gdrive_key_path
         self._gdrive_indexer = None
+        self._gdrive_synced = False
         self.files = {}
         self.streams = {}
         self.mtimes = {}
@@ -347,6 +348,16 @@ class Scanner:
                 for destination in ("words", "lowercase_paths"):
                     share_db_path = self.share_db_paths[destination]
                     Shares.remove_db_file(share_db_path)
+
+                # Sync all Google Drive roots once before per-permission scans
+                gdrive_roots = self._collect_gdrive_roots()
+                if gdrive_roots:
+                    from pynicotine.gdrive import get_gdrive_db_path
+                    db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
+                    unique_names = {vn for _fid, vn in gdrive_roots}
+                    label = next(iter(unique_names)) if len(unique_names) == 1 else None
+                    self._sync_gdrive_roots(gdrive_roots, db_path, share_label=label)
+                self._gdrive_synced = True
 
                 # Scan shares
                 for permission_level in (
@@ -552,6 +563,7 @@ class Scanner:
                 linked_paths = [
                     fp for vn, fp, *_ in shared_folder_paths
                     if vn == virtual_name and (fp.startswith("gdrive:") or fp.startswith("gdrive://"))
+                    and fp not in self.processed_share_paths
                 ]
                 self.scan_gdrive_folder(linked_paths, virtual_name)
                 for lp in linked_paths:
@@ -580,14 +592,100 @@ class Scanner:
 
         return False
 
+    def _collect_gdrive_roots(self) -> list[tuple[str, str]]:
+        """Collects active Google Drive (folder_id, virtual_name) roots in rescan_dirs precedence order."""
+        from pynicotine.gdrive import extract_gdrive_folder_id, is_gdrive_path
+
+        roots: list[tuple[str, str]] = []
+        seen_names: set[str] = set()
+        seen_paths: set[str] = set()
+
+        for shared_folders in self.share_groups:
+            sorted_folders = sorted(shared_folders)
+            for virtual_name, folder_path, *_unused in sorted_folders:
+                if virtual_name in seen_names or folder_path in seen_paths:
+                    continue
+
+                if is_gdrive_path(folder_path):
+                    linked_paths = [
+                        fp for vn, fp, *_ in sorted_folders
+                        if vn == virtual_name and is_gdrive_path(fp) and fp not in seen_paths
+                    ]
+                    for lp in linked_paths:
+                        fid = extract_gdrive_folder_id(lp)
+                        if fid:
+                            roots.append((fid, virtual_name))
+                        seen_paths.add(lp)
+                else:
+                    seen_paths.add(folder_path)
+
+                seen_names.add(virtual_name)
+
+        return roots
+
+    def _sync_gdrive_roots(self, roots: list[tuple[str, str]], db_path, share_label: str | None = None) -> None:
+        """Runs a single batched Drive index or incremental changes sync for roots."""
+        if not roots:
+            return
+
+        from pynicotine.gdrive import GoogleDriveIndexer, get_default_auth
+
+        try:
+            if share_label:
+                self.writer.send(
+                    ScannerLogMessage(
+                        _("Syncing Google Drive share '%(name)s'…"),
+                        {"name": share_label},
+                    )
+                )
+            else:
+                self.writer.send(
+                    ScannerLogMessage(
+                        ngettext(
+                            "Syncing %(num)s Google Drive folder…",
+                            "Syncing %(num)s Google Drive folders…",
+                            len(roots),
+                        ),
+                        {"num": len(roots)},
+                    )
+                )
+
+            if self._gdrive_indexer is None:
+                configured_key = (
+                    self.gdrive_key_path
+                    if (self.gdrive_key_path and os.path.exists(self.gdrive_key_path))
+                    else None
+                )
+                auth = get_default_auth(configured_key)
+                self._gdrive_indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True)
+
+            if self.rebuild:
+                self._gdrive_indexer.index_folders_batch(roots)
+            else:
+                self._gdrive_indexer.sync_changes_batch(roots)
+
+        except Exception as err:
+            if share_label:
+                self.writer.send(
+                    ScannerLogMessage(
+                        _("Google Drive sync failed for '%(name)s': %(error)s"),
+                        {"name": share_label, "error": str(err)},
+                    )
+                )
+            else:
+                self.writer.send(
+                    ScannerLogMessage(
+                        _("Google Drive sync failed: %(error)s"),
+                        {"error": str(err)},
+                    )
+                )
+
     def scan_gdrive_folder(self, shared_folder_paths, virtual_share_name: str) -> None:
         """Build shares from local SQLite Google Drive metadata database."""
         from pynicotine.gdrive import (
-            GoogleDriveIndexer,
             extract_gdrive_folder_id,
-            get_default_auth,
             get_gdrive_db_path,
-            open_gdrive_db,
+            open_gdrive_db_fast_ro,
         )
 
         db_path = get_gdrive_db_path()
@@ -598,57 +696,82 @@ class Scanner:
 
         folder_paths = [shared_folder_paths] if isinstance(shared_folder_paths, str) else shared_folder_paths
 
-        if self.rebuild or self.rescan:
-            try:
-                self.writer.send(
-                    ScannerLogMessage(
-                        _("Syncing Google Drive share '%(name)s'…"),
-                        {"name": virtual_share_name},
-                    )
-                )
-                if self._gdrive_indexer is None:
-                    configured_key = (
-                        self.gdrive_key_path
-                        if (self.gdrive_key_path and os.path.exists(self.gdrive_key_path))
-                        else None
-                    )
-                    auth = get_default_auth(configured_key)
-                    self._gdrive_indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True)
-                for folder_path in folder_paths:
-                    folder_id = extract_gdrive_folder_id(folder_path)
-                    if self.rebuild:
-                        self._gdrive_indexer.index_folder(folder_id, virtual_share_name)
-                    else:
-                        self._gdrive_indexer.sync_recent_changes(folder_id, virtual_share_name)
-            except Exception as err:
-                self.writer.send(
-                    ScannerLogMessage(
-                        _("Google Drive sync failed for '%(name)s': %(error)s"),
-                        {"name": virtual_share_name, "error": str(err)},
-                    )
-                )
+        if not self._gdrive_synced and (self.rebuild or self.rescan):
+            roots = [
+                (fid, virtual_share_name)
+                for fp in folder_paths
+                if (fid := extract_gdrive_folder_id(fp))
+            ]
+            self._sync_gdrive_roots(roots, db_path, share_label=virtual_share_name)
 
-        escaped_share_name = (
-            virtual_share_name.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-        )
+        if not os.path.isfile(db_path):
+            return
+
+        allowed_root_ids = {
+            fid for fp in folder_paths if (fid := extract_gdrive_folder_id(fp))
+        }
+        if not allowed_root_ids:
+            return
+
         virtual_prefix = f"{virtual_share_name}\\"
+        # ord('\\') == 92, ord(']') == 93; bounds exact prefix under SQLite COLLATE NOCASE
+        range_end = f"{virtual_share_name}]"
+        # Match SQLite COLLATE NOCASE (ASCII-only case folding) so advertised entries match get_gdrive_file_id
+        ascii_lower_table = _ASCII_LOWER_TABLE
+        selected_by_nocase: dict[str, tuple] = {}
+        duplicate_count = 0
 
-        with open_gdrive_db(db_path) as conn:
-            rows = conn.execute("""
-                SELECT file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime
+        with open_gdrive_db_fast_ro(db_path) as conn:
+            cursor = conn.execute(
+                """
+                SELECT file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime,
+                       root_folder_id, folder_id
                 FROM files
-                WHERE virtual_path = ?
-                   OR (virtual_path LIKE ? ESCAPE '!' AND substr(virtual_path, 1, ?) = ?)
-                ORDER BY virtual_path
-            """, (
-                virtual_share_name,
-                f"{escaped_share_name}\\%",
-                len(virtual_prefix),
-                virtual_prefix,
-            )).fetchall()
+                WHERE virtual_path = ? COLLATE NOCASE
+                UNION ALL
+                SELECT file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime,
+                       root_folder_id, folder_id
+                FROM files
+                WHERE virtual_path >= ? COLLATE NOCASE AND virtual_path < ? COLLATE NOCASE
+                """,
+                (virtual_share_name, virtual_prefix, range_end),
+            )
+            for row in cursor:
+                virtual_path = row[1]
+                if virtual_path != virtual_share_name and not virtual_path.startswith(virtual_prefix):
+                    continue
+
+                root_folder_id = row[10]
+                if root_folder_id is not None:
+                    if root_folder_id not in allowed_root_ids:
+                        continue
+                elif row[11] not in allowed_root_ids:
+                    # Legacy rows without root_folder_id only match if directly inside a configured root
+                    continue
+
+                nocase_key = virtual_path.translate(ascii_lower_table)
+                existing = selected_by_nocase.get(nocase_key)
+                if existing is not None:
+                    if row[0] < existing[0]:
+                        skipped_path, skipped_id = existing[1], existing[0]
+                        selected_by_nocase[nocase_key] = row
+                    else:
+                        skipped_path, skipped_id = virtual_path, row[0]
+
+                    if duplicate_count < 5:
+                        self.writer.send(
+                            ScannerLogMessage(
+                                _("Skipping duplicate Google Drive path '%(path)s' (file ID %(id)s)"),
+                                {"path": skipped_path, "id": skipped_id},
+                            )
+                        )
+                    duplicate_count += 1
+                    continue
+
+                selected_by_nocase[nocase_key] = row
 
         folders = defaultdict(list)
-        for row in rows:
+        for row in selected_by_nocase.values():
             virtual_path = row[1]
             if "\\" in virtual_path:
                 folder_part = virtual_path.rsplit("\\", 1)[0]
@@ -656,34 +779,49 @@ class Scanner:
                 folder_part = virtual_share_name
             folders[folder_part].append(row)
 
-        for folder_virtual_path, items in folders.items():
+        for folder_virtual_path in sorted(folders):
+            items = folders[folder_virtual_path]
+            items.sort(key=lambda row: (row[2].lower(), row[0]))
+
             self.writer.send(self.current_folder_count)
             file_list = []
-            folder_words = folder_virtual_path.lower().translate(TRANSLATE_PUNCTUATION).split()
+            folder_lower = folder_virtual_path.lower()
+            folder_words = folder_lower.translate(TRANSLATE_PUNCTUATION).split()
 
             for item in items:
-                file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime = item
+                file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime = item[:10]
+                real_path = f"gdrive://{file_id}"
+                if real_path in self.files:
+                    continue
+
+                name_lower = name.lower()
                 quality = (bitrate, vbr, samplerate, bitdepth) if bitrate is not None else None
                 file_data = [virtual_path, size, quality, duration]
-                real_path = f"gdrive://{file_id}"
 
                 basename_file_data = file_data[:]
                 basename_file_data[0] = name
                 file_list.append(basename_file_data)
 
                 file_index = self.current_file_index
-                name_lower = name.lower()
 
                 for k in set(folder_words + name_lower.translate(TRANSLATE_PUNCTUATION).split()):
                     self.word_index[k].append(file_index)
 
                 self.files[real_path] = file_data
                 self.mtimes[real_path] = mtime or 0.0
-                self.lowercase_paths[folder_virtual_path.lower()][name_lower] = file_index
+                self.lowercase_paths[folder_lower][name_lower] = file_index
                 self.current_file_index += 1
 
             self.streams[folder_virtual_path] = self.get_folder_stream(file_list)
             self.current_folder_count += 1
+
+        if duplicate_count > 5:
+            self.writer.send(
+                ScannerLogMessage(
+                    _("Skipped %(num)s additional duplicate Google Drive paths in '%(name)s'"),
+                    {"num": duplicate_count - 5, "name": virtual_share_name},
+                )
+            )
 
     def scan_shared_folder(self, shared_folder_path: str, old_mtimes, old_files) -> None:
         """Scan a shared folder for all subfolders, files and their metadata."""
@@ -866,6 +1004,126 @@ class Scanner:
         return bytes(stream)
 
 
+_ASCII_LOWER_TABLE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_GDRIVE_RO_LOCAL = thread_local()
+_GDRIVE_RO_GEN_LOCK = Lock()
+_GDRIVE_RO_GENERATION = 0
+
+
+def _close_thread_gdrive_ro_conn() -> None:
+    """Closes only the calling thread's cached SQLite RO connection (never touches foreign threads)."""
+    entry = getattr(_GDRIVE_RO_LOCAL, "entry", None)
+    if entry is None:
+        return
+    _GDRIVE_RO_LOCAL.entry = None
+    _gen, _path, conn = entry
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _close_all_gdrive_ro_conns() -> None:
+    """Invalidates cached RO SQLite connections across threads via generation bump."""
+    global _GDRIVE_RO_GENERATION
+    with _GDRIVE_RO_GEN_LOCK:
+        _GDRIVE_RO_GENERATION += 1
+    _close_thread_gdrive_ro_conn()
+
+
+def _get_thread_gdrive_ro_conn(db_path_str: str):
+    """Returns a thread-local read-only SQLite connection for sub-millisecond cold-miss lookups."""
+    import sqlite3
+    from pathlib import Path
+
+    current_gen = _GDRIVE_RO_GENERATION
+    entry = getattr(_GDRIVE_RO_LOCAL, "entry", None)
+    if entry is not None:
+        gen, cached_path, conn = entry
+        if gen == current_gen and cached_path == db_path_str:
+            return conn
+        _close_thread_gdrive_ro_conn()
+
+    resolved = Path(db_path_str).resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA query_only = ON")
+    except Exception:
+        conn.close()
+        raise
+
+    _GDRIVE_RO_LOCAL.entry = (current_gen, db_path_str, conn)
+    return conn
+
+
+@functools.lru_cache(maxsize=65536)
+def _lookup_gdrive_file_id(db_path_str: str, virtual_path: str, allowed_roots: tuple[str, ...] = ()) -> str | None:
+    """Cached read-only SQLite lookup keyed by (db_path, virtual_path, allowed_roots)."""
+    conn = _get_thread_gdrive_ro_conn(db_path_str)
+    try:
+        if allowed_roots:
+            rows = conn.execute(
+                "SELECT file_id, root_folder_id, folder_id FROM files WHERE virtual_path = ? COLLATE NOCASE",
+                (virtual_path,),
+            ).fetchall()
+            allowed_set = set(allowed_roots)
+            matches = [
+                fid for fid, rid, folder_id in rows
+                if (rid in allowed_set if rid is not None else folder_id in allowed_set)
+            ]
+        else:
+            rows = conn.execute(
+                "SELECT file_id FROM files WHERE virtual_path = ? COLLATE NOCASE",
+                (virtual_path,),
+            ).fetchall()
+            matches = [row[0] for row in rows]
+    except Exception:
+        _close_thread_gdrive_ro_conn()
+        raise
+
+    return min(matches) if matches else None
+
+
+@functools.lru_cache(maxsize=65536)
+def _lookup_gdrive_file_roots(db_path_str: str, file_id: str) -> tuple[str | None, str] | None:
+    """Cached read-only SQLite lookup returning (root_folder_id, folder_id) for file_id."""
+    conn = _get_thread_gdrive_ro_conn(db_path_str)
+    try:
+        row = conn.execute(
+            "SELECT root_folder_id, folder_id FROM files WHERE file_id = ?",
+            (file_id,),
+        ).fetchone()
+    except Exception:
+        _close_thread_gdrive_ro_conn()
+        raise
+
+    return (row[0], row[1]) if row else None
+
+
+def _get_gdrive_file_id(virtual_path: str, allowed_roots: tuple[str, ...] = ()) -> str | None:
+    from pynicotine.gdrive import get_gdrive_db_path
+
+    db_path = get_gdrive_db_path()
+    if not db_path:
+        return None
+    try:
+        return _lookup_gdrive_file_id(str(db_path), virtual_path, allowed_roots)
+    except Exception:
+        return None
+
+
+def _clear_gdrive_file_id_cache() -> None:
+    _lookup_gdrive_file_id.cache_clear()
+    _lookup_gdrive_file_roots.cache_clear()
+    _close_all_gdrive_ro_conns()
+
+
+_get_gdrive_file_id.cache_clear = _clear_gdrive_file_id_cache
+_get_gdrive_file_id.cache_info = _lookup_gdrive_file_id.cache_info
+
+
 class Shares:
     __slots__ = ("share_dbs", "initialized", "compressed_shares", "share_db_paths",
                  "file_path_index", "_scanner_process", "_scanner_reader", "_rescan_daily_timer_id",
@@ -930,6 +1188,7 @@ class Shares:
 
         self.stop_scanner()
         self.close_shares(self.share_dbs)
+        Shares.get_gdrive_file_id.cache_clear()
         self.initialized = False
 
     def _server_login(self, msg: Login) -> None:
@@ -969,24 +1228,57 @@ class Shares:
 
         return index
 
-    @staticmethod
-    @functools.lru_cache(maxsize=16384)
-    def get_gdrive_file_id(virtual_path: str) -> str | None:
-        from pynicotine.gdrive import get_gdrive_db_path, open_gdrive_db
+    get_gdrive_file_id = staticmethod(_get_gdrive_file_id)
+
+    def _is_gdrive_real_path_configured(
+        self, real_path: str, virtual_path: str | None = None, permission_level: PermissionLevel | None = None
+    ) -> bool:
+        """Checks that a gdrive:// file still belongs to a currently configured Drive share and root."""
+        from pynicotine.gdrive import extract_gdrive_folder_id, get_gdrive_db_path, is_gdrive_path
+
+        file_id = real_path[len("gdrive://"):].split("?", 1)[0]
+        if not file_id:
+            return False
+
+        share_groups = self.get_shared_folders()
+        if permission_level == PermissionLevel.PUBLIC:
+            groups = (share_groups[0],)
+        elif permission_level == PermissionLevel.BUDDY:
+            groups = (share_groups[1],)
+        elif permission_level == PermissionLevel.TRUSTED:
+            groups = (share_groups[2],)
+        else:
+            groups = share_groups
+
+        target_vn_cf = virtual_path.partition("\\")[0].casefold() if virtual_path else None
+        allowed_roots: set[str] = set()
+        for shares in groups:
+            for vn, fp, *_unused in shares:
+                if not is_gdrive_path(fp):
+                    continue
+                if target_vn_cf is not None and vn.casefold() != target_vn_cf:
+                    continue
+                fid = extract_gdrive_folder_id(fp)
+                if fid:
+                    allowed_roots.add(fid)
+
+        if not allowed_roots:
+            return False
+
         db_path = get_gdrive_db_path()
         if not db_path:
-            return None
+            return False
+
         try:
-            with open_gdrive_db(db_path) as conn:
-                row = conn.execute(
-                    "SELECT file_id FROM files WHERE virtual_path = ? COLLATE NOCASE",
-                    (virtual_path,)
-                ).fetchone()
-                if row:
-                    return row[0]
+            root_info = _lookup_gdrive_file_roots(str(db_path), file_id)
         except Exception:
-            pass
-        return None
+            return False
+
+        if root_info is None:
+            return False
+
+        root_folder_id, folder_id = root_info
+        return (root_folder_id in allowed_roots) if root_folder_id is not None else (folder_id in allowed_roots)
 
     def virtual2real(self, virtual_path: str, revert_backslash: bool = False, is_lowercase_path: bool = False) -> str:
 
@@ -995,7 +1287,12 @@ class Shares:
 
             if real_path_index is not None:
                 # Mangled path from a Soulseek NS client (all lowercase)
-                return self.file_path_index[real_path_index]
+                real_path = self.file_path_index[real_path_index]
+                if real_path.startswith("gdrive://") and not self._is_gdrive_real_path_configured(
+                    real_path, virtual_path=virtual_path
+                ):
+                    return "__INVALID_SHARE__" + virtual_path
+                return real_path
 
         share_groups = self.get_shared_folders()
 
@@ -1003,7 +1300,14 @@ class Shares:
             for virtual_name, folder_path, *_unused in shares:
                 if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
                     if virtual_path.startswith(virtual_name + "\\"):
-                        file_id = self.get_gdrive_file_id(virtual_path)
+                        from pynicotine.gdrive import extract_gdrive_folder_id
+                        allowed_roots = tuple(sorted({
+                            fid for vn, fp, *_ in shares
+                            if vn == virtual_name
+                            and (fp.startswith("gdrive:") or fp.startswith("gdrive://"))
+                            and (fid := extract_gdrive_folder_id(fp))
+                        }))
+                        file_id = self.get_gdrive_file_id(virtual_path, allowed_roots)
                         if file_id:
                             return f"gdrive://{file_id}"
                         return "__INVALID_SHARE__" + virtual_path
@@ -1099,21 +1403,35 @@ class Shares:
         size = None
 
         if not real_path.startswith("__INVALID_SHARE__"):
+            is_gdrive = real_path.startswith("gdrive://")
+
             if public_shared_files is not None and real_path in public_shared_files:
-                file_is_shared = True
-                _file_name, size, *_unused = public_shared_files[real_path]
+                file_name, candidate_size, *_unused = public_shared_files[real_path]
+                if not is_gdrive or self._is_gdrive_real_path_configured(
+                    real_path, virtual_path=file_name, permission_level=PermissionLevel.PUBLIC
+                ):
+                    file_is_shared = True
+                    size = candidate_size
 
             elif (buddy_shared_files is not None and username in core.buddies.users
                     and real_path in buddy_shared_files):
-                file_is_shared = True
-                _file_name, size, *_unused = buddy_shared_files[real_path]
+                file_name, candidate_size, *_unused = buddy_shared_files[real_path]
+                if not is_gdrive or self._is_gdrive_real_path_configured(
+                    real_path, virtual_path=file_name, permission_level=PermissionLevel.BUDDY
+                ):
+                    file_is_shared = True
+                    size = candidate_size
 
             elif trusted_shared_files is not None:
                 user_data = core.buddies.users.get(username)
 
                 if user_data and user_data.is_trusted and real_path in trusted_shared_files:
-                    file_is_shared = True
-                    _file_name, size, *_unused = trusted_shared_files[real_path]
+                    file_name, candidate_size, *_unused = trusted_shared_files[real_path]
+                    if not is_gdrive or self._is_gdrive_real_path_configured(
+                        real_path, virtual_path=file_name, permission_level=PermissionLevel.TRUSTED
+                    ):
+                        file_is_shared = True
+                        size = candidate_size
 
         if not file_is_shared:
             log.add_transfer("File is not present in the database of shared files, not sharing: "
@@ -1268,10 +1586,14 @@ class Shares:
                             db_path = get_gdrive_db_path()
                             if db_path:
                                 fid = extract_gdrive_folder_id(folder_path)
-                                GoogleDriveIndexer(db_path).remove_folder_index(fid)
+                                GoogleDriveIndexer(db_path, init_db=False).remove_folder_index(fid)
                             Shares.get_gdrive_file_id.cache_clear()
-                        except Exception:
-                            pass
+                        except Exception as err:
+                            log.add(
+                                _("Failed to remove Google Drive metadata for '%(path)s': %(error)s"),
+                                {"path": folder_path, "error": str(err)},
+                            )
+                            Shares.get_gdrive_file_id.cache_clear()
                     return True
 
         return False
@@ -1343,20 +1665,28 @@ class Shares:
     # Scanning #
 
     def _sync_gdrive_shares_worker(self) -> None:
-        from pynicotine.gdrive import GoogleDriveIndexer, extract_gdrive_folder_id, get_gdrive_db_path
-        db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
-        share_groups = self.get_shared_folders()
-        for shares in share_groups:
+        from pynicotine.gdrive import GoogleDriveIndexer, extract_gdrive_folder_id, get_gdrive_db_path, is_gdrive_path
+
+        roots: list[tuple[str, str]] = []
+        for shares in self.get_shared_folders():
             for virtual_name, folder_path, *_unused in shares:
-                if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
+                if is_gdrive_path(folder_path):
                     folder_id = extract_gdrive_folder_id(folder_path)
-                    try:
-                        indexer = GoogleDriveIndexer(db_path)
-                        new_files = indexer.sync_recent_changes(folder_id, virtual_name)
-                        if new_files > 0:
-                            log.add(_("Google Drive: Synced %s new files for '%s'"), (new_files, virtual_name))
-                    except Exception as err:
-                        log.add(_("Failed to sync Google Drive changes: %s"), (str(err),))
+                    if folder_id:
+                        roots.append((folder_id, virtual_name))
+
+        if not roots:
+            return
+
+        db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
+        try:
+            indexer = GoogleDriveIndexer(db_path, cache_folders=True)
+            changed = indexer.sync_changes_batch(roots)
+            if changed > 0:
+                Shares.get_gdrive_file_id.cache_clear()
+                log.add(_("Google Drive: Synced %s changes across shared folders"), (changed,))
+        except Exception as err:
+            log.add(_("Failed to sync Google Drive changes: %s"), (str(err),))
 
     def sync_gdrive_shares(self) -> None:
         """Checks for newly uploaded files in Google Drive shares asynchronously."""
@@ -1422,6 +1752,9 @@ class Shares:
         successful = self._process_scanner(self._scanner_process, self._scanner_reader)
         self._scanner_process = None
         self._scanner_reader = None
+
+        if successful:
+            Shares.get_gdrive_file_id.cache_clear()
 
         return successful
 
