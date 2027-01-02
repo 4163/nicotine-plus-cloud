@@ -64,10 +64,9 @@
               </object>
             </child>
             <child>
-              <object class="GtkButton" id="_add_gdrive_folder_button">
-                <property name="tooltip-text" translatable="yes">Google Drive Share…</property>
+              <object class="GtkMenuButton" id="gdrive_menu_button">
+                <property name="tooltip-text" translatable="yes">Google Drive</property>
                 <property name="visible">True</property>
-                <signal name="clicked" handler="on_add_gdrive_folder"/>
                 <child>
                   <object class="GtkBox">
                     <property name="spacing">6</property>
@@ -79,11 +78,17 @@
                       </object>
                     </child>
                     <child>
-                      <object class="GtkLabel">
+                      <object class="GtkLabel" id="gdrive_menu_label">
                         <property name="ellipsize">end</property>
-                        <property name="label" translatable="yes">_Google Drive…</property>
-                        <property name="mnemonic-widget">_add_gdrive_folder_button</property>
+                        <property name="label" translatable="yes">_Google Drive</property>
+                        <property name="mnemonic-widget">gdrive_menu_button</property>
                         <property name="use-underline">True</property>
+                        <property name="visible">True</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkImage">
+                        <property name="icon-name">pan-down-symbolic</property>
                         <property name="visible">True</property>
                       </object>
                     </child>

@@ -14,19 +14,40 @@ try:
 except ValueError:
     pass
 
+from gi.repository import Gio
 from gi.repository import GLib
 from gi.repository import Gtk
 from gi.repository import Pango
 
 from pynicotine.config import config
 from pynicotine.core import core
-from pynicotine.gdrive import GoogleDriveAuth, GoogleDriveIndexer, get_default_auth, get_gdrive_db_path
+from pynicotine.gdrive import (
+    GoogleDriveAuth,
+    GoogleDriveIndexer,
+    canonical_gdrive_uri,
+    get_default_auth,
+    get_gdrive_db_path,
+)
+from pynicotine.gdrive_manifest import (
+    DEFAULT_MANIFEST_FILENAME,
+    ImportCancelledError,
+    ImportPlan,
+    ManifestError,
+    build_manifest_from_share_groups,
+    commit_import_plan,
+    prepare_import_plan,
+    resolve_active_service_account,
+    reverify_import_plan,
+    write_manifest_file,
+)
 from pynicotine.gtkgui.widgets import clipboard
 from pynicotine.gtkgui.widgets.combobox import ComboBox
-from pynicotine.gtkgui.widgets.dialogs import Dialog, MessageDialog
-from pynicotine.gtkgui.widgets.filechooser import FileChooser
+from pynicotine.gtkgui.widgets.dialogs import Dialog, MessageDialog, OptionDialog
+from pynicotine.gtkgui.widgets.filechooser import FileChooser, FileChooserSave
 from pynicotine.gtkgui.widgets.theme import add_css_class
+from pynicotine.gtkgui.widgets.window import Window
 from pynicotine.logfacility import log
+from pynicotine.shares import PermissionLevel
 
 if "_" not in globals():
     _ = lambda s: s
@@ -38,15 +59,18 @@ class GoogleDriveShareDialog(Dialog):
     def __init__(self, application, shares_page=None) -> None:
         self.application = application
         self.shares_page = shares_page
-        self.auth = get_default_auth()
+        configured_key = config.sections.get("transfers", {}).get("gdrive_key_path") or None
+        self.auth = get_default_auth(configured_key)
 
         self.selected_folder_id = ""
         self.selected_folder_name = ""
         self.shared_folders: list[dict[str, str]] = []
+        self._closed = False
+        self._conflict_check_gen = 0
 
         # Action buttons
         self.cancel_button = Gtk.Button(label=_("Cancel"))
-        self.cancel_button.connect("clicked", lambda *_: self.close())
+        self.cancel_button.connect("clicked", self._on_cancel_clicked)
 
         self.add_button = Gtk.Button(label=_("Add Share"))
         add_css_class(self.add_button, "suggested-action")
@@ -77,6 +101,7 @@ class GoogleDriveShareDialog(Dialog):
             buttons_start=(self.cancel_button,),
             buttons_end=(self.add_button,),
             default_button=self.add_button,
+            close_callback=self._on_dialog_closed,
             title=_("Add Google Drive Share"),
             width=580,
             modal=True,
@@ -326,7 +351,20 @@ class GoogleDriveShareDialog(Dialog):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_cancel_clicked(self, *_args) -> None:
+        self._closed = True
+        self._conflict_check_gen += 1
+        self.spinner.stop()
+        self.close()
+
+    def _on_dialog_closed(self, *_args) -> None:
+        self._closed = True
+        self._conflict_check_gen += 1
+        self.spinner.stop()
+
     def _on_shared_folders_loaded(self, folders: list[dict[str, str]]) -> None:
+        if self._closed:
+            return
         self.spinner.stop()
         self.refresh_button.set_sensitive(True)
         self.shared_folders = folders
@@ -386,6 +424,8 @@ class GoogleDriveShareDialog(Dialog):
             self._validate()
 
     def _on_custom_title_fetched(self, name: str) -> None:
+        if self._closed:
+            return
         if name and not self.share_name_entry.get_text().strip():
             self.share_name_entry.set_text(name)
         self.selected_folder_name = name
@@ -434,33 +474,59 @@ class GoogleDriveShareDialog(Dialog):
         is_linked = self.link_check.get_active()
 
         if is_linked:
+            self._conflict_check_gen += 1
+            check_gen = self._conflict_check_gen
             self.spinner.start()
             self.add_button.set_sensitive(False)
 
             def check_worker():
+                error_msg = None
                 try:
                     db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
-                    indexer = GoogleDriveIndexer(db_path, auth=self.auth)
+                    indexer = GoogleDriveIndexer(db_path, auth=self.auth, init_db=False)
                     conflicts = indexer.detect_conflicts(folder_id, virtual_name)
                 except Exception as err:
                     conflicts = []
-                    log.add(_("Error checking Google Drive folder conflicts: %s"), (str(err),))
+                    error_msg = str(err)
+                    log.add(_("Error checking Google Drive folder conflicts: %s"), (error_msg,))
 
-                GLib.idle_add(self._on_conflict_check_done, conflicts, folder_id, virtual_name)
+                GLib.idle_add(self._on_conflict_check_done, conflicts, error_msg, folder_id, virtual_name, check_gen)
 
             threading.Thread(target=check_worker, daemon=True).start()
             return
 
         self._complete_add_share(folder_id, virtual_name, allow_duplicate=False)
 
-    def _on_conflict_check_done(self, conflicts: list[str], folder_id: str, virtual_name: str) -> None:
+    def _on_conflict_check_done(
+        self,
+        conflicts: list[str],
+        error_msg: str | None,
+        folder_id: str,
+        virtual_name: str,
+        check_gen: int | None = None,
+    ) -> None:
+        if self._closed or (check_gen is not None and check_gen != self._conflict_check_gen):
+            return
+
         self.spinner.stop()
         self.add_button.set_sensitive(True)
 
+        if error_msg is not None:
+            MessageDialog(
+                application=self.application,
+                title=_("Conflict Check Failed"),
+                message=_(
+                    "Could not verify Google Drive folder conflicts. "
+                    "Linking was rejected to prevent transfer errors."
+                ),
+                long_message=error_msg
+            ).present()
+            return
+
         if conflicts:
-            conflict_sample = "\n".join(f"• {c}" for c in conflicts[:5])
-            if len(conflicts) > 5:
-                conflict_sample += f"\n... and {len(conflicts) - 5} more"
+            conflict_sample = "\n".join(f"• {c}" for c in conflicts[:10])
+            if len(conflicts) > 10:
+                conflict_sample += f"\n…and {len(conflicts) - 10} more"
 
             MessageDialog(
                 application=self.application,
@@ -500,8 +566,8 @@ class GoogleDriveShareDialog(Dialog):
                 self.shares_page.shares_list_view.remove_row(
                     self.shares_page.shares_list_view.iterators[gdrive_uri]
                 )
-            icon = "insert-link-symbolic" if allow_duplicate else ""
-            self.shares_page.shares_list_view.add_row([added_name, icon, gdrive_uri, _("Public")])
+            self.shares_page.shares_list_view.add_row([added_name, "", gdrive_uri, _("Public")])
+            self.shares_page.refresh_share_link_icons()
 
         # Persist config to disk
         config.write_configuration()
@@ -535,3 +601,522 @@ class GoogleDriveShareDialog(Dialog):
                 log.add(_("Failed to start Google Drive indexer: %s"), (str(err),))
 
         self.close()
+
+
+def _apply_json_file_filters(chooser: FileChooser) -> None:
+    """Adds JSON and All files filters to a FileChooser or FileChooserSave."""
+    json_filter = Gtk.FileFilter()
+    json_filter.set_name(_("JSON files (*.json)"))
+    json_filter.add_pattern("*.json")
+
+    all_filter = Gtk.FileFilter()
+    all_filter.set_name(_("All files"))
+    all_filter.add_pattern("*")
+
+    if chooser.using_new_api:
+        filters = Gio.ListStore(item_type=Gtk.FileFilter)
+        filters.append(json_filter)
+        filters.append(all_filter)
+        chooser.file_chooser.set_filters(filters)
+        chooser.file_chooser.set_default_filter(json_filter)
+        return
+
+    chooser.file_chooser.add_filter(json_filter)
+    chooser.file_chooser.add_filter(all_filter)
+    chooser.file_chooser.set_filter(json_filter)
+
+
+def _visibility_label(visibility: PermissionLevel) -> str:
+    if visibility == PermissionLevel.BUDDY:
+        return _("Buddies")
+    if visibility == PermissionLevel.TRUSTED:
+        return _("Trusted")
+    return _("Public")
+
+
+class GoogleDriveImportProgressDialog(Dialog):
+    """Compact modal progress dialog shown during read-only import pre-flight checks."""
+
+    def __init__(self, application, cancel_event: threading.Event) -> None:
+        self.cancel_event = cancel_event
+        self._disposed = False
+
+        self.cancel_button = Gtk.Button(label=_("_Cancel"), use_underline=True)
+        self.cancel_button.connect("clicked", self._on_cancel_clicked)
+
+        content_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=12,
+            margin_start=24,
+            margin_end=24,
+            margin_top=20,
+            margin_bottom=20,
+        )
+
+        self.spinner = Gtk.Spinner()
+        self.spinner.start()
+
+        label = Gtk.Label(
+            label=_("Checking Google Drive folders and conflicts…"),
+            xalign=0,
+            wrap=True,
+        )
+        content_box.append(self.spinner)
+        content_box.append(label)
+
+        super().__init__(
+            application=application,
+            content_box=content_box,
+            buttons_end=(self.cancel_button,),
+            close_callback=self._on_dialog_closed,
+            title=_("Importing Google Drive Shares"),
+            width=420,
+            modal=True,
+            resizable=False,
+        )
+
+    def _finish_present(self, present_callback):
+        if getattr(self, "_disposed", True) or not hasattr(self, "widget"):
+            return
+        super()._finish_present(present_callback)
+
+    def dispose(self) -> None:
+        """Destroys this one-shot progress dialog so hidden GTK windows never accumulate."""
+        if getattr(self, "_disposed", True):
+            return
+        self._disposed = True
+        self.close_callback = None
+        if hasattr(self, "spinner"):
+            self.spinner.stop()
+        if self in Window.active_dialogs:
+            Window.active_dialogs.remove(self)
+        if hasattr(self, "widget"):
+            self.application.remove_window(self.widget)
+            self.destroy()
+
+    def _on_cancel_clicked(self, *_args) -> None:
+        self.cancel_event.set()
+        self.dispose()
+
+    def _on_dialog_closed(self, *_args) -> None:
+        # Defer destroy until after Dialog._on_close_request finishes hiding self.widget
+        self.cancel_event.set()
+        if hasattr(self, "spinner"):
+            self.spinner.stop()
+        GLib.idle_add(self.dispose)
+
+
+def _format_import_preview(plan: ImportPlan) -> tuple[str, str]:
+    new_folder_count = sum(len(s.folder_ids) for s in plan.new_shares)
+    merged_folder_count = sum(len(s.folder_ids) for s in plan.merged_shares)
+    already_count = len(plan.already_configured)
+
+    summary_lines = [
+        _("New shares: %(shares)s (%(folders)s folder(s))") % {
+            "shares": len(plan.new_shares),
+            "folders": new_folder_count,
+        },
+        _("Merged into existing shares: %(shares)s (%(folders)s folder(s))") % {
+            "shares": len(plan.merged_shares),
+            "folders": merged_folder_count,
+        },
+        _("Already configured: %(folders)s folder(s)") % {"folders": already_count},
+        "",
+        _("Imported shares are saved immediately. Cancelling Preferences won't undo them."),
+    ]
+
+    detail_lines: list[str] = []
+    if plan.new_shares:
+        detail_lines.append(_("New shares:"))
+        for share in plan.new_shares:
+            detail_lines.append(
+                f"• {share.virtual_name} ({_visibility_label(share.visibility)}, {len(share.folder_ids)} folder(s))"
+            )
+    if plan.merged_shares:
+        if detail_lines:
+            detail_lines.append("")
+        detail_lines.append(_("Merged into existing shares:"))
+        for share in plan.merged_shares:
+            detail_lines.append(
+                f"• {share.virtual_name} ({_visibility_label(share.visibility)}, +{len(share.folder_ids)} folder(s))"
+            )
+    if plan.already_configured:
+        if detail_lines:
+            detail_lines.append("")
+        detail_lines.append(
+            _("Already configured (skipped): %(count)s folder(s)") % {"count": already_count}
+        )
+
+    return "\n".join(summary_lines), "\n".join(detail_lines)
+
+
+def _show_manifest_error(application, shares_page, error: ManifestError) -> None:
+    long_message = error.format_details() or None
+
+    if error.error_kind in {"service_account_mismatch", "service_account_missing"}:
+        def on_response(_dialog, response_id, _data):
+            if response_id == "open_settings":
+                GoogleDriveShareDialog(application=application, shares_page=shares_page).present()
+
+        OptionDialog(
+            application=application,
+            title=error.title,
+            message=error.message,
+            long_message=long_message,
+            buttons=[
+                ("cancel", _("_Dismiss")),
+                ("open_settings", _("Open Google Drive Settings…")),
+            ],
+            callback=on_response,
+        ).present()
+        return
+
+    MessageDialog(
+        application=application,
+        title=error.title,
+        message=error.message,
+        long_message=long_message,
+    ).present()
+
+
+def _start_batch_indexer(
+    application,
+    committed: list[tuple[str, PermissionLevel, str]],
+    auth: GoogleDriveAuth,
+) -> None:
+    """Indexes committed Drive folders sequentially with one cached folder graph, then rescans."""
+    def worker():
+        succeeded = 0
+        failed: list[str] = []
+
+        try:
+            db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
+            indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True)
+        except Exception as err:
+            log.add(_("Failed to initialize Google Drive metadata database: %s"), (str(err),))
+            failed.append(f"Metadata database initialization: {err}")
+            indexer = None
+
+        if indexer is not None:
+            for virtual_name, _vis, folder_id in committed:
+                try:
+                    last_reported = [0]
+
+                    def on_progress(count, total_size_bytes, vname=virtual_name):
+                        if count - last_reported[0] >= 5000:
+                            last_reported[0] = count
+                            from pynicotine.utils import human_size, humanize
+                            log.add(
+                                _("Google Drive indexing '%s': %s files (%s)..."),
+                                (vname, humanize(count), human_size(total_size_bytes)),
+                            )
+
+                    total = indexer.index_folder(folder_id, virtual_name, progress_callback=on_progress)
+                    from pynicotine.utils import humanize
+                    log.add(
+                        _("Google Drive indexing complete for '%s' (%s): %s files ready!"),
+                        (virtual_name, folder_id, humanize(total)),
+                    )
+                    succeeded += 1
+                except Exception as err:
+                    log.add(
+                        _("Failed to index imported Google Drive folder '%s' (%s): %s"),
+                        (virtual_name, folder_id, str(err)),
+                    )
+                    failed.append(f"{virtual_name} ({folder_id}): {err}")
+
+        def finish_on_main_thread():
+            core.shares.rescan_shares()
+            if failed:
+                sample = "\n".join(f"• {item}" for item in failed[:10])
+                if len(failed) > 10:
+                    sample += f"\n…and {len(failed) - 10} more"
+                MessageDialog(
+                    application=application,
+                    title=_("Google Drive Indexing Incomplete"),
+                    message=_(
+                        "Imported shares were saved, and %(ok)s of %(total)s folder(s) finished indexing. "
+                        "Run Rescan Shares later to retry the remaining folder(s)."
+                    ) % {"ok": succeeded, "total": len(committed)},
+                    long_message=sample,
+                ).present()
+
+        GLib.idle_add(finish_on_main_thread)
+
+    threading.Thread(target=worker, daemon=True, name="gdrive-import-indexer").start()
+
+
+def export_gdrive_shares(application, shares_page=None) -> None:
+    """Exports Google Drive shares from SharesPage draft state to a v1 JSON manifest."""
+    if shares_page is not None:
+        share_groups = (
+            shares_page.shared_folders,
+            shares_page.buddy_shared_folders,
+            shares_page.trusted_shared_folders,
+        )
+    else:
+        share_groups = core.shares.get_shared_folders()
+
+    try:
+        _auth, active_email = resolve_active_service_account(for_import=False)
+        payload, share_count, folder_count = build_manifest_from_share_groups(
+            share_groups, active_email
+        )
+    except ManifestError as err:
+        _show_manifest_error(application, shares_page, err)
+        return
+
+    def on_save_selected(selected: list[str], _data) -> None:
+        target_path = next(iter(selected), None)
+        if not target_path:
+            return
+
+        try:
+            saved_path = write_manifest_file(target_path, payload)
+        except OSError as err:
+            MessageDialog(
+                application=application,
+                title=_("Export Failed"),
+                message=_("Could not write the Google Drive share manifest file."),
+                long_message=str(err),
+            ).present()
+            return
+
+        log.add(
+            _("Exported %s Google Drive folder(s) across %s virtual share(s) to %s"),
+            (folder_count, share_count, str(saved_path)),
+        )
+        MessageDialog(
+            application=application,
+            title=_("Google Drive Shares Exported"),
+            message=_(
+                "Exported %(folders)s Google Drive folder(s) across %(shares)s virtual share(s). "
+                "Local folders aren't included."
+            ) % {"folders": folder_count, "shares": share_count},
+            long_message=str(saved_path),
+        ).present()
+
+    chooser = FileChooserSave(
+        application=application,
+        callback=on_save_selected,
+        title=_("Export Google Drive Shares"),
+        initial_folder=str(Path.home()),
+        initial_file=DEFAULT_MANIFEST_FILENAME,
+    )
+    _apply_json_file_filters(chooser)
+    chooser.present()
+
+
+def import_gdrive_shares(application, shares_page=None) -> None:
+    """Imports Google Drive shares from a v1 JSON manifest with fail-closed validation."""
+    def on_file_selected(selected: list[str], _data) -> None:
+        file_path = next(iter(selected), None)
+        if not file_path:
+            return
+
+        snapshots = [core.shares.get_shared_folders()]
+        if shares_page is not None:
+            snapshots.append((
+                shares_page.shared_folders[:],
+                shares_page.buddy_shared_folders[:],
+                shares_page.trusted_shared_folders[:],
+            ))
+
+        cancel_event = threading.Event()
+        progress_dialog = GoogleDriveImportProgressDialog(application, cancel_event)
+        progress_dialog.present()
+
+        def worker():
+            plan: ImportPlan | None = None
+            auth: GoogleDriveAuth | None = None
+            error: Exception | None = None
+            try:
+                plan, auth = prepare_import_plan(
+                    file_path,
+                    snapshots,
+                    cancel_event=cancel_event,
+                )
+            except Exception as err:
+                error = err
+
+            GLib.idle_add(_on_preflight_finished, plan, auth, error)
+
+        def _on_preflight_finished(
+            plan: ImportPlan | None,
+            auth: GoogleDriveAuth | None,
+            error: Exception | None,
+        ) -> None:
+            was_cancelled = isinstance(error, ImportCancelledError) or cancel_event.is_set()
+            progress_dialog.dispose()
+
+            if was_cancelled:
+                return
+
+            if isinstance(error, ManifestError):
+                _show_manifest_error(application, shares_page, error)
+                return
+
+            if error is not None:
+                MessageDialog(
+                    application=application,
+                    title=_("Import Failed"),
+                    message=_("An unexpected error occurred while validating the manifest. Nothing was imported."),
+                    long_message=str(error),
+                ).present()
+                return
+
+            assert plan is not None and auth is not None
+
+            if not plan.to_add:
+                MessageDialog(
+                    application=application,
+                    title=_("No New Shares to Import"),
+                    message=_("All shares in this file are already set up."),
+                ).present()
+                return
+
+            summary_message, detail_text = _format_import_preview(plan)
+
+            def on_confirm_import(_dialog, response_id, _data) -> None:
+                if response_id != "ok":
+                    return
+
+                confirm_snapshots = [core.shares.get_shared_folders()]
+                if shares_page is not None:
+                    confirm_snapshots.append((
+                        shares_page.shared_folders[:],
+                        shares_page.buddy_shared_folders[:],
+                        shares_page.trusted_shared_folders[:],
+                    ))
+
+                confirm_cancel = threading.Event()
+                confirm_progress = GoogleDriveImportProgressDialog(application, confirm_cancel)
+                confirm_progress.present()
+
+                def reverify_worker():
+                    rechecked_plan: ImportPlan | None = None
+                    rechecked_auth: GoogleDriveAuth | None = None
+                    reverify_error: Exception | None = None
+                    try:
+                        rechecked_plan, rechecked_auth = reverify_import_plan(
+                            plan,
+                            confirm_snapshots,
+                            cancel_event=confirm_cancel,
+                        )
+                    except Exception as err:
+                        reverify_error = err
+
+                    GLib.idle_add(_on_reverify_finished, rechecked_plan, rechecked_auth, reverify_error)
+
+                def _on_reverify_finished(
+                    rechecked_plan: ImportPlan | None,
+                    rechecked_auth: GoogleDriveAuth | None,
+                    reverify_error: Exception | None,
+                ) -> None:
+                    was_confirm_cancelled = (
+                        isinstance(reverify_error, ImportCancelledError) or confirm_cancel.is_set()
+                    )
+                    confirm_progress.dispose()
+
+                    if was_confirm_cancelled:
+                        return
+
+                    if isinstance(reverify_error, ManifestError):
+                        _show_manifest_error(application, shares_page, reverify_error)
+                        return
+
+                    if reverify_error is not None:
+                        MessageDialog(
+                            application=application,
+                            title=_("Import Failed"),
+                            message=_(
+                                "An unexpected error occurred while verifying the import. Nothing was imported."
+                            ),
+                            long_message=str(reverify_error),
+                        ).present()
+                        return
+
+                    assert rechecked_plan is not None and rechecked_auth is not None
+
+                    draft_groups = None
+                    if shares_page is not None:
+                        draft_groups = (
+                            shares_page.shared_folders,
+                            shares_page.buddy_shared_folders,
+                            shares_page.trusted_shared_folders,
+                        )
+
+                    try:
+                        committed, verified_auth = commit_import_plan(
+                            rechecked_plan,
+                            draft_share_groups=draft_groups,
+                        )
+                    except ManifestError as commit_err:
+                        _show_manifest_error(application, shares_page, commit_err)
+                        return
+
+                    if not committed:
+                        MessageDialog(
+                            application=application,
+                            title=_("No New Shares to Import"),
+                            message=_("All shares in this file are already set up."),
+                        ).present()
+                        return
+
+                    if shares_page is not None:
+                        for virtual_name, vis, folder_id in committed:
+                            gdrive_uri = canonical_gdrive_uri(folder_id)
+                            if gdrive_uri in shares_page.shares_list_view.iterators:
+                                shares_page.shares_list_view.remove_row(
+                                    shares_page.shares_list_view.iterators[gdrive_uri]
+                                )
+                            shares_page.shares_list_view.add_row(
+                                [virtual_name, "", gdrive_uri, _visibility_label(vis)],
+                                select_row=False,
+                            )
+                        shares_page.refresh_share_link_icons()
+
+                    unique_virtual = len({vn for vn, _vis, _fid in committed})
+                    log.add(
+                        _("Imported %s Google Drive folder(s) across %s virtual share(s), background indexer started"),
+                        (len(committed), unique_virtual),
+                    )
+                    _start_batch_indexer(application, committed, verified_auth)
+
+                    MessageDialog(
+                        application=application,
+                        title=_("Google Drive Shares Imported"),
+                        message=_(
+                            "Imported %(folders)s Google Drive folder(s) across %(shares)s virtual share(s). "
+                            "Indexing is running in the background and shares will go live when finished."
+                        ) % {"folders": len(committed), "shares": unique_virtual},
+                    ).present()
+
+                threading.Thread(
+                    target=reverify_worker,
+                    daemon=True,
+                    name="gdrive-import-reverify",
+                ).start()
+
+            OptionDialog(
+                application=application,
+                title=_("Import Google Drive Shares?"),
+                message=summary_message,
+                long_message=detail_text or None,
+                buttons=[
+                    ("cancel", _("_Cancel")),
+                    ("ok", _("_Import")),
+                ],
+                callback=on_confirm_import,
+            ).present()
+
+        threading.Thread(target=worker, daemon=True, name="gdrive-import-preflight").start()
+
+    chooser = FileChooser(
+        application=application,
+        callback=on_file_selected,
+        title=_("Import Google Drive Shares"),
+        initial_folder=str(Path.home()),
+    )
+    _apply_json_file_filters(chooser)
+    chooser.present()

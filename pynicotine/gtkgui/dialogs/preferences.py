@@ -668,6 +668,8 @@ class SharesPage:
             self.file_manager_button,
             self.filter_list_container,
             self.filter_list_page,
+            self.gdrive_menu_button,
+            self.gdrive_menu_label,
             self.rescan_daily_toggle,
             self.rescan_hour_container,
             self.rescan_on_startup_toggle,
@@ -772,8 +774,22 @@ class SharesPage:
             ("#" + _("Remove"), self.on_remove_filter)
         )
 
+        self.gdrive_popup_menu = PopupMenu(application)
+        self.gdrive_popup_menu.add_items(
+            ("#" + _("_Add Share…"), self.on_add_gdrive_folder),
+            ("", None),
+            ("#" + _("_Import Google Drive Shares…"), self.on_import_gdrive_shares),
+            ("#" + _("_Export Google Drive Shares…"), self.on_export_gdrive_shares)
+        )
+        self.gdrive_popup_menu.update_model()
+        self.gdrive_popup_menu.set_menu_button(self.gdrive_menu_button)
+
+        if GTK_API_VERSION >= 4:
+            inner_button = next(iter(self.gdrive_menu_button))
+            self.gdrive_menu_label.set_mnemonic_widget(inner_button)
+
         self.popup_menus = (
-            self.shares_popup_menu, self.filter_popup_menu
+            self.shares_popup_menu, self.filter_popup_menu, self.gdrive_popup_menu
         )
 
         for widget, name, title in (
@@ -970,6 +986,21 @@ class SharesPage:
             select_multiple=True
         ).present()
 
+    def refresh_share_link_icons(self):
+        """Refreshes linked-share icons across all rows in shares_list_view."""
+        all_shares = self.shared_folders + self.buddy_shared_folders + self.trusted_shared_folders
+        virtual_counts = Counter(vn for vn, *_ in all_shares)
+
+        for folder_path, iterator in self.shares_list_view.iterators.items():
+            current_icon = self.shares_list_view.get_row_value(iterator, "readable")
+            if current_icon == "dialog-warning-symbolic":
+                continue
+
+            vname = self.shares_list_view.get_row_value(iterator, "virtual_name")
+            expected_icon = "insert-link-symbolic" if virtual_counts[vname] > 1 else ""
+            if current_icon != expected_icon:
+                self.shares_list_view.set_row_value(iterator, "readable", expected_icon)
+
     def on_add_gdrive_folder(self, *_args):
 
         from pynicotine.gtkgui.dialogs.gdrive import GoogleDriveShareDialog
@@ -978,6 +1009,24 @@ class SharesPage:
             application=self.application,
             shares_page=self
         ).present()
+
+    def on_import_gdrive_shares(self, *_args):
+
+        from pynicotine.gtkgui.dialogs.gdrive import import_gdrive_shares
+
+        import_gdrive_shares(
+            application=self.application,
+            shares_page=self
+        )
+
+    def on_export_gdrive_shares(self, *_args):
+
+        from pynicotine.gtkgui.dialogs.gdrive import export_gdrive_shares
+
+        export_gdrive_shares(
+            application=self.application,
+            shares_page=self
+        )
 
     def on_edit_shared_folder_response(self, dialog, _response_id, iterator):
 
@@ -1007,6 +1056,7 @@ class SharesPage:
         )
 
         self.shares_list_view.add_row([new_virtual_name, readable, folder_path, new_accessible_to_short])
+        self.refresh_share_link_icons()
 
     def on_edit_shared_folder(self, *_args):
 
@@ -1041,13 +1091,15 @@ class SharesPage:
             )
             self.shares_list_view.remove_row(orig_iterator)
 
+        self.refresh_share_link_icons()
+
     def on_open_file_manager(self, *_args):
 
         for iterator in self.shares_list_view.get_selected_rows():
             folder_path = self.shares_list_view.get_row_value(iterator, "folder")
-            if folder_path.startswith("gdrive://"):
-                from pynicotine.utils import open_uri
-                folder_id = folder_path[len("gdrive://"):].strip("/")
+            if folder_path.startswith("gdrive:"):
+                from pynicotine.gdrive import extract_gdrive_folder_id
+                folder_id = extract_gdrive_folder_id(folder_path)
                 open_uri(f"https://drive.google.com/drive/folders/{folder_id}")
                 return
             open_folder_path(folder_path, create_folder=True)
