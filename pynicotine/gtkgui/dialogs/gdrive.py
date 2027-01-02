@@ -6,6 +6,7 @@
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 import gi
@@ -637,7 +638,13 @@ def _visibility_label(visibility: PermissionLevel) -> str:
 class GoogleDriveImportProgressDialog(Dialog):
     """Compact modal progress dialog shown during read-only import pre-flight checks."""
 
-    def __init__(self, application, cancel_event: threading.Event) -> None:
+    def __init__(
+        self,
+        application,
+        cancel_event: threading.Event,
+        *,
+        initial_status: str | None = None,
+    ) -> None:
         self.cancel_event = cancel_event
         self._disposed = False
 
@@ -656,13 +663,13 @@ class GoogleDriveImportProgressDialog(Dialog):
         self.spinner = Gtk.Spinner()
         self.spinner.start()
 
-        label = Gtk.Label(
-            label=_("Checking Google Drive folders and conflicts…"),
+        self.status_label = Gtk.Label(
+            label=initial_status or _("Checking Google Drive folders and conflicts…"),
             xalign=0,
             wrap=True,
         )
         content_box.append(self.spinner)
-        content_box.append(label)
+        content_box.append(self.status_label)
 
         super().__init__(
             application=application,
@@ -674,6 +681,12 @@ class GoogleDriveImportProgressDialog(Dialog):
             modal=True,
             resizable=False,
         )
+
+    def set_status(self, message: str) -> None:
+        """Updates the progress label while the dialog is still active."""
+        if getattr(self, "_disposed", True) or not hasattr(self, "status_label"):
+            return
+        self.status_label.set_text(message)
 
     def _finish_present(self, present_callback):
         if getattr(self, "_disposed", True) or not hasattr(self, "widget"):
@@ -779,66 +792,94 @@ def _show_manifest_error(application, shares_page, error: ManifestError) -> None
     ).present()
 
 
+def _make_progress_callback(
+    dialog: GoogleDriveImportProgressDialog,
+    cancel_event: threading.Event,
+    *,
+    min_interval: float = 0.1,
+):
+    """Creates a rate-limited thread-safe callback updating a progress dialog."""
+    lock = threading.Lock()
+    last_emit = [0.0]
+    last_phase = [""]
+
+    def on_progress(message: str) -> None:
+        if cancel_event.is_set():
+            return
+        phase = message.partition("(")[0]
+        now = time.monotonic()
+        with lock:
+            if phase == last_phase[0] and (now - last_emit[0]) < min_interval:
+                return
+            last_phase[0] = phase
+            last_emit[0] = now
+        GLib.idle_add(dialog.set_status, message)
+
+    return on_progress
+
+
 def _start_batch_indexer(
     application,
     committed: list[tuple[str, PermissionLevel, str]],
     auth: GoogleDriveAuth,
+    *,
+    preflight_changes_token: str = "",
+    preflight_rows: tuple = (),
 ) -> None:
-    """Indexes committed Drive folders sequentially with one cached folder graph, then rescans."""
+    """Persists verified preflight rows (or runs a single batch sweep), then rescans shares."""
+    roots = [(folder_id, virtual_name) for virtual_name, _vis, folder_id in committed]
+
     def worker():
-        succeeded = 0
-        failed: list[str] = []
+        nonlocal preflight_rows
+        error_msg: str | None = None
+        indexed_count = 0
 
         try:
             db_path = get_gdrive_db_path() or os.path.join(config.data_folder_path, "gdrive_metadata.db")
             indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True)
+
+            if preflight_changes_token:
+                indexed_count = indexer.write_indexed_rows(
+                    roots,
+                    preflight_rows,
+                    preflight_changes_token,
+                )
+                preflight_rows = ()
+            else:
+                last_reported = [0]
+
+                def on_progress(count: int, total_size_bytes: int) -> None:
+                    if count - last_reported[0] >= 5000:
+                        last_reported[0] = count
+                        from pynicotine.utils import human_size, humanize
+                        log.add(
+                            _("Google Drive indexing: %s files (%s)…"),
+                            (humanize(count), human_size(total_size_bytes)),
+                        )
+
+                indexed_count = indexer.index_folders_batch(roots, progress_cb=on_progress)
+
+            from pynicotine.utils import humanize
+            log.add(
+                _("Google Drive indexing complete for %s folder(s): %s files ready!"),
+                (len(roots), humanize(indexed_count)),
+            )
         except Exception as err:
-            log.add(_("Failed to initialize Google Drive metadata database: %s"), (str(err),))
-            failed.append(f"Metadata database initialization: {err}")
-            indexer = None
-
-        if indexer is not None:
-            for virtual_name, _vis, folder_id in committed:
-                try:
-                    last_reported = [0]
-
-                    def on_progress(count, total_size_bytes, vname=virtual_name):
-                        if count - last_reported[0] >= 5000:
-                            last_reported[0] = count
-                            from pynicotine.utils import human_size, humanize
-                            log.add(
-                                _("Google Drive indexing '%s': %s files (%s)..."),
-                                (vname, humanize(count), human_size(total_size_bytes)),
-                            )
-
-                    total = indexer.index_folder(folder_id, virtual_name, progress_callback=on_progress)
-                    from pynicotine.utils import humanize
-                    log.add(
-                        _("Google Drive indexing complete for '%s' (%s): %s files ready!"),
-                        (virtual_name, folder_id, humanize(total)),
-                    )
-                    succeeded += 1
-                except Exception as err:
-                    log.add(
-                        _("Failed to index imported Google Drive folder '%s' (%s): %s"),
-                        (virtual_name, folder_id, str(err)),
-                    )
-                    failed.append(f"{virtual_name} ({folder_id}): {err}")
+            error_msg = str(err)
+            preflight_rows = ()
+            log.add(_("Failed to index imported Google Drive shares: %s"), (error_msg,))
 
         def finish_on_main_thread():
             core.shares.rescan_shares()
-            if failed:
-                sample = "\n".join(f"• {item}" for item in failed[:10])
-                if len(failed) > 10:
-                    sample += f"\n…and {len(failed) - 10} more"
+            if error_msg is not None:
                 MessageDialog(
                     application=application,
                     title=_("Google Drive Indexing Incomplete"),
                     message=_(
-                        "Imported shares were saved, and %(ok)s of %(total)s folder(s) finished indexing. "
-                        "Run Rescan Shares later to retry the remaining folder(s)."
-                    ) % {"ok": succeeded, "total": len(committed)},
-                    long_message=sample,
+                        "Imported shares were saved, but background indexing failed for "
+                        "%(total)s folder(s). Run Rescan Shares later to retry."
+                    ) % {"total": len(committed)},
+                    long_message=error_msg,
                 ).present()
 
         GLib.idle_add(finish_on_main_thread)
@@ -925,6 +966,7 @@ def import_gdrive_shares(application, shares_page=None) -> None:
         cancel_event = threading.Event()
         progress_dialog = GoogleDriveImportProgressDialog(application, cancel_event)
         progress_dialog.present()
+        preflight_progress_cb = _make_progress_callback(progress_dialog, cancel_event)
 
         def worker():
             plan: ImportPlan | None = None
@@ -935,6 +977,7 @@ def import_gdrive_shares(application, shares_page=None) -> None:
                     file_path,
                     snapshots,
                     cancel_event=cancel_event,
+                    progress_cb=preflight_progress_cb,
                 )
             except Exception as err:
                 error = err
@@ -990,8 +1033,13 @@ def import_gdrive_shares(application, shares_page=None) -> None:
                     ))
 
                 confirm_cancel = threading.Event()
-                confirm_progress = GoogleDriveImportProgressDialog(application, confirm_cancel)
+                confirm_progress = GoogleDriveImportProgressDialog(
+                    application,
+                    confirm_cancel,
+                    initial_status=_("Re-verifying Google Drive shares…"),
+                )
                 confirm_progress.present()
+                reverify_progress_cb = _make_progress_callback(confirm_progress, confirm_cancel)
 
                 def reverify_worker():
                     rechecked_plan: ImportPlan | None = None
@@ -1002,6 +1050,7 @@ def import_gdrive_shares(application, shares_page=None) -> None:
                             plan,
                             confirm_snapshots,
                             cancel_event=confirm_cancel,
+                            progress_cb=reverify_progress_cb,
                         )
                     except Exception as err:
                         reverify_error = err
@@ -1055,7 +1104,12 @@ def import_gdrive_shares(application, shares_page=None) -> None:
                         _show_manifest_error(application, shares_page, commit_err)
                         return
 
+                    preflight_changes_token = rechecked_plan.preflight_changes_token
+                    preflight_rows = rechecked_plan.preflight_rows
+                    rechecked_plan = None
+
                     if not committed:
+                        preflight_rows = ()
                         MessageDialog(
                             application=application,
                             title=_("No New Shares to Import"),
@@ -1064,24 +1118,35 @@ def import_gdrive_shares(application, shares_page=None) -> None:
                         return
 
                     if shares_page is not None:
-                        for virtual_name, vis, folder_id in committed:
-                            gdrive_uri = canonical_gdrive_uri(folder_id)
-                            if gdrive_uri in shares_page.shares_list_view.iterators:
-                                shares_page.shares_list_view.remove_row(
-                                    shares_page.shares_list_view.iterators[gdrive_uri]
+                        shares_page.shares_list_view.freeze()
+                        try:
+                            for virtual_name, vis, folder_id in committed:
+                                gdrive_uri = canonical_gdrive_uri(folder_id)
+                                if gdrive_uri in shares_page.shares_list_view.iterators:
+                                    shares_page.shares_list_view.remove_row(
+                                        shares_page.shares_list_view.iterators[gdrive_uri]
+                                    )
+                                shares_page.shares_list_view.add_row(
+                                    [virtual_name, "", gdrive_uri, _visibility_label(vis)],
+                                    select_row=False,
                                 )
-                            shares_page.shares_list_view.add_row(
-                                [virtual_name, "", gdrive_uri, _visibility_label(vis)],
-                                select_row=False,
-                            )
-                        shares_page.refresh_share_link_icons()
+                            shares_page.refresh_share_link_icons()
+                        finally:
+                            shares_page.shares_list_view.unfreeze()
 
                     unique_virtual = len({vn for vn, _vis, _fid in committed})
                     log.add(
                         _("Imported %s Google Drive folder(s) across %s virtual share(s), background indexer started"),
                         (len(committed), unique_virtual),
                     )
-                    _start_batch_indexer(application, committed, verified_auth)
+                    _start_batch_indexer(
+                        application,
+                        committed,
+                        verified_auth,
+                        preflight_changes_token=preflight_changes_token,
+                        preflight_rows=preflight_rows,
+                    )
+                    preflight_rows = ()
 
                     MessageDialog(
                         application=application,

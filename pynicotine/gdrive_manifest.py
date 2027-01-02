@@ -11,21 +11,23 @@ import re
 import sqlite3
 import tempfile
 import threading
-import urllib.error
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from pynicotine.config import config
 from pynicotine.core import core
 from pynicotine.gdrive import (
+    DriveCancelledError,
     GoogleDriveAuth,
     GoogleDriveIndexer,
     canonical_gdrive_uri,
     extract_gdrive_folder_id,
     get_default_auth,
     get_gdrive_db_path,
+    get_gdrive_db_signature,
+    is_access_denied_http_error,
     is_gdrive_path,
     open_gdrive_db_readonly,
 )
@@ -54,6 +56,8 @@ VALID_VISIBILITIES = {level.value: level for level in VISIBILITY_ORDER}
 MAX_DETAIL_ITEMS = 10
 
 ShareGroupTuple = tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]
+DbSignature = tuple[tuple[bool, int, int], tuple[bool, int, int]]
+ProgressCallback = Callable[[str], None]
 
 
 class ImportCancelledError(Exception):
@@ -115,6 +119,21 @@ class ImportPlan:
     existing_drive_roots: dict[str, tuple[str, PermissionLevel]]
     baseline_snapshots: tuple[tuple[tuple[tuple[str, str], ...], ...], ...]
     verified_incoming_files: tuple[tuple[str, str], ...] = ()
+    preflight_changes_token: str = ""
+    preflight_rows: tuple[tuple[Any, ...], ...] = ()
+    preflight_external_roots: tuple[str, ...] = ()
+    preflight_external_root_parents: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    preflight_db_sig: DbSignature | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PreflightResult:
+    verified_incoming_files: tuple[tuple[str, str], ...]
+    changes_token: str
+    incoming_rows: tuple[tuple[Any, ...], ...]
+    external_roots: tuple[str, ...]
+    external_root_parents: tuple[tuple[str, tuple[str, ...]], ...]
+    db_sig: DbSignature
 
 
 def _freeze_share_groups(
@@ -790,6 +809,65 @@ def _detect_root_overlaps(
     return overlaps
 
 
+def _is_nocase_exact(name: str) -> bool:
+    """Returns True when SQLite ASCII COLLATE NOCASE matches name identically to Python casefold."""
+    return all(ch.isascii() or ch.lower() == ch.upper() for ch in name)
+
+
+def _discover_matching_sqlite_roots(
+    conn: sqlite3.Connection,
+    linked_cf_set: set[str],
+) -> tuple[list[str], bool]:
+    """Finds root share names in SQLite whose casefold matches linked_cf_set via idx_root_folder_id.
+
+    Returns (matching_root_names, needs_full_scan). Falls back to full scan when legacy
+    root_folder_id IS NULL rows exist or idx_root_folder_id is unavailable.
+    """
+    has_root_idx = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_root_folder_id'"
+    ).fetchone()
+    if has_root_idx is None:
+        return [], True
+
+    has_null_root = conn.execute(
+        "SELECT 1 FROM files WHERE root_folder_id IS NULL LIMIT 1"
+    ).fetchone()
+    if has_null_root is not None:
+        return [], True
+
+    root_ids = [
+        row[0]
+        for row in conn.execute(
+            """
+            WITH RECURSIVE distinct_roots(id) AS (
+                SELECT min(root_folder_id) FROM files
+                UNION ALL
+                SELECT (SELECT min(root_folder_id) FROM files WHERE root_folder_id > distinct_roots.id)
+                FROM distinct_roots
+                WHERE distinct_roots.id IS NOT NULL
+            )
+            SELECT id FROM distinct_roots WHERE id IS NOT NULL
+            """
+        )
+    ]
+
+    matching_names: list[str] = []
+    seen_names: set[str] = set()
+    for root_id in root_ids:
+        sample = conn.execute(
+            "SELECT virtual_path FROM files WHERE root_folder_id = ? LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if sample is None:
+            continue
+        root_name = sample[0].split("\\", 1)[0]
+        if root_name.casefold() in linked_cf_set and root_name not in seen_names:
+            seen_names.add(root_name)
+            matching_names.append(root_name)
+
+    return matching_names, False
+
+
 def _read_sqlite_linked_rows(
     linked_vns: Sequence[str],
     db_path: str | Path,
@@ -799,6 +877,7 @@ def _read_sqlite_linked_rows(
     if not linked_vns or not db_file.is_file():
         return {}
 
+    linked_cf_set = {vn.casefold() for vn in linked_vns}
     linked_prefixes = [(vn.casefold(), f"{vn}\\".casefold()) for vn in linked_vns]
     sqlite_rows_by_cf: dict[str, list[tuple[str, str]]] = defaultdict(list)
 
@@ -809,10 +888,35 @@ def _read_sqlite_linked_rows(
             ).fetchone()
             if has_table is None:
                 return {}
-            for row_vpath, row_fid in conn.execute("SELECT virtual_path, file_id FROM files"):
-                vpath_cf = row_vpath.casefold()
-                if any(vpath_cf == vn_cf or vpath_cf.startswith(pref_cf) for vn_cf, pref_cf in linked_prefixes):
-                    sqlite_rows_by_cf[vpath_cf].append((row_vpath, row_fid))
+
+            matching_root_names, needs_full_scan = _discover_matching_sqlite_roots(conn, linked_cf_set)
+            # Combine incoming and discovered casefold-matching roots (e.g. Strasse <-> Straße)
+            query_vns = list(dict.fromkeys([*linked_vns, *matching_root_names]))
+            # Skip full scan when every matched root share name is exact under SQLite ASCII COLLATE NOCASE
+            use_indexed_query = (
+                not needs_full_scan
+                and all(_is_nocase_exact(vn) for vn in query_vns)
+            )
+
+            if use_indexed_query:
+                range_sql = (
+                    "SELECT virtual_path, file_id FROM files "
+                    "WHERE virtual_path = ? COLLATE NOCASE "
+                    "UNION ALL "
+                    "SELECT virtual_path, file_id FROM files "
+                    "WHERE virtual_path >= ? COLLATE NOCASE AND virtual_path < ? COLLATE NOCASE"
+                )
+                for vn in query_vns:
+                    for row_vpath, row_fid in conn.execute(range_sql, (vn, f"{vn}\\", f"{vn}]")):
+                        sqlite_rows_by_cf[row_vpath.casefold()].append((row_vpath, row_fid))
+            else:
+                for row_vpath, row_fid in conn.execute("SELECT virtual_path, file_id FROM files"):
+                    vpath_cf = row_vpath.casefold()
+                    if any(
+                        vpath_cf == vn_cf or vpath_cf.startswith(pref_cf)
+                        for vn_cf, pref_cf in linked_prefixes
+                    ):
+                        sqlite_rows_by_cf[vpath_cf].append((row_vpath, row_fid))
     except (OSError, sqlite3.Error) as err:
         raise ManifestError(
             "Metadata Database Verification Failed",
@@ -851,74 +955,143 @@ def _check_sqlite_linked_conflicts(
     return conflicts
 
 
-def verify_drive_access_and_conflicts(
-    plan: ImportPlan,
-    auth: GoogleDriveAuth,
-    db_path: str | Path,
-    cancel_event: threading.Event | None = None,
-) -> tuple[tuple[str, str], ...]:
-    """Runs fail-closed Drive access, ancestry overlap, and linked path conflict checks.
-
-    Returns the verified (virtual_path, file_id) pairs for incoming linked roots.
-    """
-    if not plan.to_add:
-        return ()
-
-    _check_cancelled(cancel_event)
-
-    # Read-only pre-flight must never create or migrate gdrive_metadata.db
-    indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True, init_db=False)
+def _emit_progress(progress_cb: ProgressCallback | None, message: str) -> None:
+    if progress_cb is None:
+        return
     try:
-        folder_graph = dict(indexer.fetch_folder_graph())
-    except Exception as err:
-        raise ManifestError(
-            "Google Drive Verification Failed",
-            "Could not query Google Drive to verify folders and conflicts. Nothing was imported.",
-            error_kind="drive_error",
-            details=(str(err),),
-        ) from err
+        progress_cb(message)
+    except Exception:
+        pass
 
-    _check_cancelled(cancel_event)
 
-    # Verify every incoming folder ID is accessible, non-trashed, and a folder
-    access_errors: list[str] = []
-    for vn, _vis, fid in plan.to_add:
-        _check_cancelled(cancel_event)
-        if fid in folder_graph:
-            continue
+def _validate_folder_metadata(
+    fid: str,
+    virtual_name: str,
+    meta: dict[str, Any],
+) -> tuple[tuple[str, tuple[str, ...]] | None, str | None]:
+    if meta.get("trashed"):
+        return None, f"Folder '{fid}' (for '{virtual_name}') is in the Google Drive trash"
+    if meta.get("mimeType") != DRIVE_FOLDER_MIME:
+        return None, f"ID '{fid}' (for '{virtual_name}') is not a Google Drive folder"
+    parents = tuple(p for p in meta.get("parents", []) if isinstance(p, str))
+    return (meta.get("name", fid), parents), None
 
-        try:
-            meta = auth.get_folder_metadata(fid)
-        except urllib.error.HTTPError as err:
-            if err.code in {403, 404}:
-                access_errors.append(
-                    f"Folder '{fid}' (for '{vn}') is not accessible to {plan.manifest.service_account_email}"
-                )
+
+_MAX_EXTERNAL_ANCESTOR_DEPTH = 64
+
+
+def _resolve_external_ancestors(
+    roots: set[str],
+    folder_graph: dict[str, tuple[str, tuple[str, ...]]],
+    auth: GoogleDriveAuth,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, ...]:
+    """Resolves missing existing roots and intermediate ancestors upward through folder_graph."""
+    visited_graph: set[str] = set()
+    fetched_ids: set[str] = set()
+    resolved_ancestors: list[str] = []
+
+    # Traverse known graph nodes to collect unvisited missing roots/ancestors without stopping at graph hits
+    stack = list(roots)
+    rounds = 0
+    while True:
+        missing: set[str] = set()
+        while stack:
+            node_id = stack.pop()
+            if not node_id or node_id in visited_graph:
                 continue
+            visited_graph.add(node_id)
+
+            if node_id in folder_graph:
+                for parent_id in folder_graph[node_id][1]:
+                    if parent_id and parent_id not in visited_graph:
+                        stack.append(parent_id)
+            elif node_id not in fetched_ids:
+                missing.add(node_id)
+
+        if not missing:
+            break
+
+        if rounds >= _MAX_EXTERNAL_ANCESTOR_DEPTH:
             raise ManifestError(
                 "Google Drive Verification Failed",
-                "Google Drive returned an error while checking folder access. Nothing was imported.",
+                "Google Drive folder ancestry exceeded the maximum verification depth. "
+                "Nothing was imported.",
                 error_kind="drive_error",
-                details=(f"HTTP {err.code} for folder '{fid}': {err.reason}",),
-            ) from err
+                details=(f"Exceeded {_MAX_EXTERNAL_ANCESTOR_DEPTH} ancestor levels",),
+            )
+
+        rounds += 1
+        _check_cancelled(cancel_event)
+        batch = sorted(missing)
+        fetched_ids.update(batch)
+
+        try:
+            metadata_by_id, errors_by_id = auth.verify_folders_metadata(
+                batch,
+                cancel_event=cancel_event,
+            )
+        except DriveCancelledError as err:
+            raise ImportCancelledError() from err
         except Exception as err:
             raise ManifestError(
                 "Google Drive Verification Failed",
-                "Could not verify Google Drive folder access. Nothing was imported.",
+                "Could not verify Google Drive folder ancestry. Nothing was imported.",
                 error_kind="drive_error",
                 details=(str(err),),
             ) from err
 
-        if meta.get("trashed"):
-            access_errors.append(f"Folder '{fid}' (for '{vn}') is in the Google Drive trash")
-            continue
+        # Fail closed on non-access errors (timeouts, exhausted rate limits); ignore inaccessible cross-account parents
+        drive_errors = [
+            f"Folder '{fid}': {errors_by_id[fid]}"
+            for fid in sorted(errors_by_id)
+            if not is_access_denied_http_error(errors_by_id[fid])
+        ]
+        if drive_errors:
+            raise ManifestError(
+                "Google Drive Verification Failed",
+                "Could not verify Google Drive folder ancestry. Nothing was imported.",
+                error_kind="drive_error",
+                details=drive_errors,
+            )
 
-        if meta.get("mimeType") != DRIVE_FOLDER_MIME:
-            access_errors.append(f"ID '{fid}' (for '{vn}') is not a Google Drive folder")
-            continue
+        for fid in batch:
+            meta = metadata_by_id.get(fid)
+            if meta is None or meta.get("mimeType") != DRIVE_FOLDER_MIME:
+                continue
+            parents = tuple(p for p in meta.get("parents", []) if isinstance(p, str))
+            folder_graph[fid] = (meta.get("name", fid), parents)
+            resolved_ancestors.append(fid)
+            for parent_id in parents:
+                if parent_id and parent_id not in visited_graph:
+                    stack.append(parent_id)
 
-        parents = tuple(p for p in meta.get("parents", []) if isinstance(p, str))
-        folder_graph[fid] = (meta.get("name", fid), parents)
+    return tuple(sorted(set(resolved_ancestors)))
+
+
+def _raise_for_folder_metadata_errors(
+    errors_by_id: dict[str, Exception],
+    access_errors: list[str],
+    id_to_vn: dict[str, str],
+    service_account_email: str,
+) -> None:
+    drive_errors: list[str] = []
+    for fid in sorted(errors_by_id):
+        err = errors_by_id[fid]
+        vn = id_to_vn.get(fid, "")
+        label = f"Folder '{fid}' (for '{vn}')" if vn else f"Folder '{fid}'"
+        if is_access_denied_http_error(err):
+            access_errors.append(f"{label} is not accessible to {service_account_email}")
+        else:
+            drive_errors.append(f"{label}: {err}")
+
+    if drive_errors:
+        raise ManifestError(
+            "Google Drive Verification Failed",
+            "Could not verify Google Drive folder access. Nothing was imported.",
+            error_kind="drive_error",
+            details=drive_errors,
+        )
 
     if access_errors:
         raise ManifestError(
@@ -929,13 +1102,99 @@ def verify_drive_access_and_conflicts(
             details=access_errors,
         )
 
-    indexer._folders_cache = folder_graph  # Reuse verified graph for path checks
 
-    # Check ancestor/descendant overlap across all existing and incoming Drive roots
+def _verify_drive_access_and_conflicts(
+    plan: ImportPlan,
+    auth: GoogleDriveAuth,
+    db_path: str | Path,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> _PreflightResult:
+    """Runs fail-closed Drive access, ancestry overlap, and single-pass conflict/metadata scan."""
+    db_sig = get_gdrive_db_signature(db_path)
+    if not plan.to_add:
+        return _PreflightResult((), "", (), (), (), db_sig)
+
     _check_cancelled(cancel_event)
-    incoming_roots = {fid for _, _, fid in plan.to_add}
-    all_roots = set(plan.existing_drive_roots.keys()) | incoming_roots
-    overlaps = _detect_root_overlaps(all_roots, incoming_roots, folder_graph)
+    _emit_progress(progress_cb, "Loading Google Drive folder list…")
+
+    # Read-only pre-flight must never create or migrate gdrive_metadata.db
+    indexer = GoogleDriveIndexer(db_path, auth=auth, cache_folders=True, init_db=False)
+    try:
+        # Capture the changes token before reading folder graph so concurrent moves replay
+        start_page_token = indexer.get_start_page_token(cancel_event=cancel_event)
+        initial_folder_graph = dict(indexer.fetch_folder_graph(cancel_event=cancel_event))
+    except DriveCancelledError as err:
+        raise ImportCancelledError() from err
+    except Exception as err:
+        raise ManifestError(
+            "Google Drive Verification Failed",
+            "Could not query Google Drive to verify folders and conflicts. Nothing was imported.",
+            error_kind="drive_error",
+            details=(str(err),),
+        ) from err
+
+    _check_cancelled(cancel_event)
+    folder_graph = dict(initial_folder_graph)
+
+    # Verify every incoming folder ID absent from initial_folder_graph concurrently
+    id_to_vn = {fid: vn for vn, _vis, fid in plan.to_add}
+    missing_incoming = [fid for _vn, _vis, fid in plan.to_add if fid not in initial_folder_graph]
+    access_errors: list[str] = []
+
+    if missing_incoming:
+        total_missing = len(missing_incoming)
+        _emit_progress(progress_cb, f"Checking folder access (0/{total_missing})…")
+
+        def on_meta_progress(done: int, total: int) -> None:
+            _emit_progress(progress_cb, f"Checking folder access ({done}/{total})…")
+
+        try:
+            metadata_by_id, errors_by_id = auth.verify_folders_metadata(
+                missing_incoming,
+                cancel_event=cancel_event,
+                progress_cb=on_meta_progress,
+            )
+        except DriveCancelledError as err:
+            raise ImportCancelledError() from err
+        except Exception as err:
+            raise ManifestError(
+                "Google Drive Verification Failed",
+                "Could not verify Google Drive folder access. Nothing was imported.",
+                error_kind="drive_error",
+                details=(str(err),),
+            ) from err
+
+        for fid in missing_incoming:
+            meta = metadata_by_id.get(fid)
+            if meta is None:
+                continue
+            graph_entry, access_err = _validate_folder_metadata(fid, id_to_vn[fid], meta)
+            if access_err is not None:
+                access_errors.append(access_err)
+                continue
+            assert graph_entry is not None
+            folder_graph[fid] = graph_entry
+
+        _raise_for_folder_metadata_errors(
+            errors_by_id,
+            access_errors,
+            id_to_vn,
+            plan.manifest.service_account_email,
+        )
+
+    # Check ancestor/descendant overlap across all existing and incoming Drive roots,
+    # walking any missing intermediate external ancestors upward first
+    _check_cancelled(cancel_event)
+    incoming_root_ids = {fid for _, _, fid in plan.to_add}
+    all_roots = set(plan.existing_drive_roots.keys()) | incoming_root_ids
+    resolved_ancestors = _resolve_external_ancestors(
+        all_roots,
+        folder_graph,
+        auth,
+        cancel_event=cancel_event,
+    )
+    overlaps = _detect_root_overlaps(all_roots, incoming_root_ids, folder_graph)
     if overlaps:
         raise ManifestError(
             "Import Rejected",
@@ -945,7 +1204,6 @@ def verify_drive_access_and_conflicts(
             details=overlaps,
         )
 
-    # Check linked virtual directories (2+ Drive folders) for colliding virtual paths
     existing_by_vn: dict[str, list[str]] = defaultdict(list)
     for fid, (ex_vn, _ex_vis) in plan.existing_drive_roots.items():
         existing_by_vn[ex_vn].append(fid)
@@ -954,81 +1212,117 @@ def verify_drive_access_and_conflicts(
     for vn, _vis, fid in plan.to_add:
         incoming_by_vn[vn].append(fid)
 
-    # Load existing SQLite rows read-only if the database file already exists
     linked_vns = [
         vn for vn, inc_fids in incoming_by_vn.items()
         if len([f for f in existing_by_vn.get(vn, ()) if f not in inc_fids]) + len(inc_fids) >= 2
     ]
+    linked_vn_set = set(linked_vns)
+
+    # Capture DB signature before reading SQLite so any concurrent write invalidates the cache
+    db_sig = get_gdrive_db_signature(db_path)
     sqlite_rows_by_cf = _read_sqlite_linked_rows(linked_vns, db_path)
+
+    # Scan existing linked roots before incoming roots so duplicate file_ids keep existing ownership
+    existing_linked_roots: list[tuple[str, str]] = []
+    existing_linked_ids: set[str] = set()
+    for vn in linked_vns:
+        for ex_fid in existing_by_vn.get(vn, ()):
+            if ex_fid not in incoming_root_ids and ex_fid not in existing_linked_ids:
+                existing_linked_ids.add(ex_fid)
+                existing_linked_roots.append((ex_fid, vn))
+
+    incoming_root_pairs = [(fid, vn) for vn, _vis, fid in plan.to_add]
+    scan_roots = existing_linked_roots + incoming_root_pairs
+    # Roots absent from the initial Drive folder graph need BFS parent discovery
+    external_roots = {fid for fid, _vn in scan_roots if fid not in initial_folder_graph}
+    external_incoming = tuple(sorted(fid for fid, _vn in incoming_root_pairs if fid not in initial_folder_graph))
+    tracked_external_ids = tuple(sorted(set(external_incoming) | set(resolved_ancestors)))
+    external_incoming_parents = tuple(
+        (fid, folder_graph[fid][1])
+        for fid in tracked_external_ids
+        if fid in folder_graph
+    )
+
+    _emit_progress(progress_cb, f"Scanning {len(scan_roots)} Google Drive folder(s)…")
+
+    def on_scan_progress(files_seen: int, _total_size: int) -> None:
+        _emit_progress(progress_cb, f"Scanning Google Drive files ({files_seen} found)…")
+
+    try:
+        start_page_token, scanned_rows, _folder_map = indexer.scan_roots_metadata(
+            scan_roots,
+            folder_graph=folder_graph,
+            external_roots=external_roots,
+            include_full_rows=True,
+            start_page_token=start_page_token,
+            cancel_event=cancel_event,
+            progress_cb=on_scan_progress,
+        )
+    except DriveCancelledError as err:
+        raise ImportCancelledError() from err
+    except Exception as err:
+        raise ManifestError(
+            "Google Drive Verification Failed",
+            "Could not verify linked folder conflicts on Google Drive. Nothing was imported.",
+            error_kind="drive_error",
+            details=(str(err),),
+        ) from err
+
+    _check_cancelled(cancel_event)
+
+    incoming_rows: list[tuple[Any, ...]] = []
+    existing_vpaths_by_vn: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(lambda: defaultdict(list))
+    incoming_rows_by_vn: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    verified_incoming_files: list[tuple[str, str]] = []
+
+    for row in scanned_rows:
+        file_id, vpath, root_id = row[0], row[2], row[12]
+        if root_id in incoming_root_ids:
+            incoming_rows.append(row)
+            vn = id_to_vn[root_id]
+            if vn in linked_vn_set:
+                incoming_rows_by_vn[vn].append((vpath, file_id))
+                verified_incoming_files.append((vpath, file_id))
+        elif root_id in existing_linked_ids:
+            ex_vn = plan.existing_drive_roots[root_id][0]
+            existing_vpaths_by_vn[ex_vn][vpath.casefold()].append((vpath, file_id))
 
     path_conflicts: list[str] = []
     seen_conflict_keys: set[str] = set()
-    verified_incoming_files: list[tuple[str, str]] = []
 
     for vn in linked_vns:
-        incoming_fids = incoming_by_vn[vn]
-        existing_fids = [fid for fid in existing_by_vn.get(vn, ()) if fid not in incoming_fids]
-
         _check_cancelled(cancel_event)
-
-        # Check live files across ALL existing linked roots, not just unindexed ones
-        existing_vpaths: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        for ex_fid in existing_fids:
-            _check_cancelled(cancel_event)
-            try:
-                ex_files = indexer.list_folder_virtual_files(ex_fid, vn)
-            except Exception as err:
-                raise ManifestError(
-                    "Google Drive Verification Failed",
-                    "Could not verify linked folder conflicts on Google Drive. Nothing was imported.",
-                    error_kind="drive_error",
-                    details=(str(err),),
-                ) from err
-            for vpath, file_id in ex_files:
-                existing_vpaths[vpath.casefold()].append((vpath, file_id))
-
+        existing_vpaths = existing_vpaths_by_vn.get(vn, {})
         incoming_seen: dict[str, tuple[str, str]] = {}
-        for fid in incoming_fids:
-            _check_cancelled(cancel_event)
-            try:
-                candidate_files = indexer.list_folder_virtual_files(fid, vn)
-            except Exception as err:
-                raise ManifestError(
-                    "Google Drive Verification Failed",
-                    "Could not verify linked folder conflicts on Google Drive. Nothing was imported.",
-                    error_kind="drive_error",
-                    details=(str(err),),
-                ) from err
 
-            for vpath, file_id in candidate_files:
-                verified_incoming_files.append((vpath, file_id))
-                key = vpath.casefold()
-                conflict_path: str | None = None
+        for vpath, file_id in incoming_rows_by_vn.get(vn, ()):
+            key = vpath.casefold()
+            conflict_path: str | None = None
 
-                if key in incoming_seen:
-                    prev_id, prev_vpath = incoming_seen[key]
-                    if prev_id != file_id:
-                        conflict_path = prev_vpath
+            if key in incoming_seen:
+                prev_id, prev_vpath = incoming_seen[key]
+                if prev_id != file_id:
+                    conflict_path = prev_vpath
 
-                if conflict_path is None:
-                    for ex_vpath, ex_file_id in existing_vpaths.get(key, ()):
-                        if ex_file_id != file_id:
-                            conflict_path = ex_vpath
-                            break
+            if conflict_path is None:
+                for ex_vpath, ex_file_id in existing_vpaths.get(key, ()):
+                    if ex_file_id != file_id:
+                        conflict_path = ex_vpath
+                        break
 
-                if conflict_path is None:
-                    for row_vpath, row_fid in sqlite_rows_by_cf.get(key, ()):
-                        if row_fid != file_id:
-                            conflict_path = row_vpath
-                            break
+            if conflict_path is None:
+                for row_vpath, row_fid in sqlite_rows_by_cf.get(key, ()):
+                    if row_fid != file_id:
+                        conflict_path = row_vpath
+                        break
 
-                if conflict_path is not None:
-                    if key not in seen_conflict_keys:
-                        seen_conflict_keys.add(key)
-                        path_conflicts.append(conflict_path)
-                    continue
+            if conflict_path is not None:
+                if key not in seen_conflict_keys:
+                    seen_conflict_keys.add(key)
+                    path_conflicts.append(conflict_path)
+                continue
 
-                incoming_seen[key] = (file_id, vpath)
+            incoming_seen[key] = (file_id, vpath)
 
     if path_conflicts:
         raise ManifestError(
@@ -1039,10 +1333,37 @@ def verify_drive_access_and_conflicts(
             details=path_conflicts,
         )
 
-    return tuple(verified_incoming_files)
+    return _PreflightResult(
+        verified_incoming_files=tuple(verified_incoming_files),
+        changes_token=start_page_token,
+        incoming_rows=tuple(incoming_rows),
+        external_roots=external_incoming,
+        external_root_parents=external_incoming_parents,
+        db_sig=db_sig,
+    )
 
 
-def _with_verified_files(plan: ImportPlan, verified_files: tuple[tuple[str, str], ...]) -> ImportPlan:
+def verify_drive_access_and_conflicts(
+    plan: ImportPlan,
+    auth: GoogleDriveAuth,
+    db_path: str | Path,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Runs fail-closed Drive access, ancestry overlap, and linked path conflict checks.
+
+    Returns the verified (virtual_path, file_id) pairs for incoming linked roots.
+    """
+    return _verify_drive_access_and_conflicts(
+        plan,
+        auth=auth,
+        db_path=db_path,
+        cancel_event=cancel_event,
+        progress_cb=progress_cb,
+    ).verified_incoming_files
+
+
+def _with_preflight_result(plan: ImportPlan, result: _PreflightResult) -> ImportPlan:
     return ImportPlan(
         manifest=plan.manifest,
         new_shares=plan.new_shares,
@@ -1051,7 +1372,35 @@ def _with_verified_files(plan: ImportPlan, verified_files: tuple[tuple[str, str]
         to_add=plan.to_add,
         existing_drive_roots=plan.existing_drive_roots,
         baseline_snapshots=plan.baseline_snapshots,
-        verified_incoming_files=verified_files,
+        verified_incoming_files=result.verified_incoming_files,
+        preflight_changes_token=result.changes_token,
+        preflight_rows=result.incoming_rows,
+        preflight_external_roots=result.external_roots,
+        preflight_external_root_parents=result.external_root_parents,
+        preflight_db_sig=result.db_sig,
+    )
+
+
+def _with_updated_reverify(
+    plan: ImportPlan,
+    *,
+    changes_token: str,
+    db_sig: DbSignature,
+) -> ImportPlan:
+    return ImportPlan(
+        manifest=plan.manifest,
+        new_shares=plan.new_shares,
+        merged_shares=plan.merged_shares,
+        already_configured=plan.already_configured,
+        to_add=plan.to_add,
+        existing_drive_roots=plan.existing_drive_roots,
+        baseline_snapshots=plan.baseline_snapshots,
+        verified_incoming_files=plan.verified_incoming_files,
+        preflight_changes_token=changes_token,
+        preflight_rows=plan.preflight_rows,
+        preflight_external_roots=plan.preflight_external_roots,
+        preflight_external_root_parents=plan.preflight_external_root_parents,
+        preflight_db_sig=db_sig,
     )
 
 
@@ -1062,6 +1411,7 @@ def prepare_import_plan(
     auth: GoogleDriveAuth | None = None,
     db_path: str | Path | None = None,
     cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> tuple[ImportPlan, GoogleDriveAuth]:
     """Runs full read-only pre-flight validation and returns (plan, auth)."""
     _check_cancelled(cancel_event)
@@ -1079,13 +1429,14 @@ def prepare_import_plan(
             if db_path is not None
             else (get_gdrive_db_path() or Path(config.data_folder_path) / "gdrive_metadata.db")
         )
-        verified_files = verify_drive_access_and_conflicts(
+        result = _verify_drive_access_and_conflicts(
             plan,
             auth=resolved_auth,
             db_path=resolved_db,
             cancel_event=cancel_event,
+            progress_cb=progress_cb,
         )
-        plan = _with_verified_files(plan, verified_files)
+        plan = _with_preflight_result(plan, result)
 
     return plan, resolved_auth
 
@@ -1097,6 +1448,7 @@ def reverify_import_plan(
     auth: GoogleDriveAuth | None = None,
     db_path: str | Path | None = None,
     cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> tuple[ImportPlan, GoogleDriveAuth]:
     """Re-verifies snapshot identity, service account, Drive access, and SQLite conflicts before commit."""
     _check_cancelled(cancel_event)
@@ -1121,21 +1473,152 @@ def reverify_import_plan(
             error_kind="conflict",
         )
 
-    if rechecked_plan.to_add:
-        resolved_db = (
-            Path(db_path)
-            if db_path is not None
-            else (get_gdrive_db_path() or Path(config.data_folder_path) / "gdrive_metadata.db")
-        )
-        verified_files = verify_drive_access_and_conflicts(
-            rechecked_plan,
-            auth=resolved_auth,
-            db_path=resolved_db,
-            cancel_event=cancel_event,
-        )
-        rechecked_plan = _with_verified_files(rechecked_plan, verified_files)
+    if not rechecked_plan.to_add:
+        return rechecked_plan, resolved_auth
 
-    return rechecked_plan, resolved_auth
+    resolved_db = (
+        Path(db_path)
+        if db_path is not None
+        else (get_gdrive_db_path() or Path(config.data_folder_path) / "gdrive_metadata.db")
+    )
+
+    if plan.preflight_changes_token:
+        _emit_progress(progress_cb, "Checking for recent Google Drive changes…")
+        indexer = GoogleDriveIndexer(resolved_db, auth=resolved_auth, cache_folders=True, init_db=False)
+        try:
+            has_changes, next_token = indexer.has_drive_changes(
+                plan.preflight_changes_token,
+                cancel_event=cancel_event,
+            )
+        except DriveCancelledError as err:
+            raise ImportCancelledError() from err
+        except Exception as err:
+            raise ManifestError(
+                "Google Drive Verification Failed",
+                "Could not verify Google Drive changes before importing. Nothing was imported.",
+                error_kind="drive_error",
+                details=(str(err),),
+            ) from err
+
+        if not has_changes:
+            tracked_parent_ids = tuple(sorted(
+                set(plan.preflight_external_roots)
+                | {fid for fid, _parents in plan.preflight_external_root_parents}
+            ))
+            if tracked_parent_ids:
+                id_to_vn = {fid: vn for vn, _vis, fid in rechecked_plan.to_add}
+                incoming_external_set = set(plan.preflight_external_roots)
+                total_ext = len(tracked_parent_ids)
+                _emit_progress(progress_cb, f"Re-checking folder access (0/{total_ext})…")
+
+                def on_ext_progress(done: int, total: int) -> None:
+                    _emit_progress(progress_cb, f"Re-checking folder access ({done}/{total})…")
+
+                try:
+                    meta_by_id, err_by_id = resolved_auth.verify_folders_metadata(
+                        tracked_parent_ids,
+                        cancel_event=cancel_event,
+                        progress_cb=on_ext_progress,
+                    )
+                except DriveCancelledError as err:
+                    raise ImportCancelledError() from err
+                except Exception as err:
+                    raise ManifestError(
+                        "Google Drive Verification Failed",
+                        "Could not verify Google Drive folder access. Nothing was imported.",
+                        error_kind="drive_error",
+                        details=(str(err),),
+                    ) from err
+
+                access_errors: list[str] = []
+                expected_parents = dict(plan.preflight_external_root_parents)
+                parents_changed = False
+                incoming_err_by_id: dict[str, Exception] = {}
+                ancestor_drive_errors: list[str] = []
+
+                for fid, err in err_by_id.items():
+                    if fid in incoming_external_set:
+                        incoming_err_by_id[fid] = err
+                    elif is_access_denied_http_error(err):
+                        parents_changed = True
+                    else:
+                        ancestor_drive_errors.append(f"Folder '{fid}': {err}")
+
+                if ancestor_drive_errors:
+                    raise ManifestError(
+                        "Google Drive Verification Failed",
+                        "Could not verify Google Drive folder ancestry. Nothing was imported.",
+                        error_kind="drive_error",
+                        details=ancestor_drive_errors,
+                    )
+
+                for fid in tracked_parent_ids:
+                    meta = meta_by_id.get(fid)
+                    if meta is None:
+                        continue
+                    if fid in incoming_external_set:
+                        graph_entry, access_err = _validate_folder_metadata(fid, id_to_vn.get(fid, ""), meta)
+                        if access_err is not None:
+                            access_errors.append(access_err)
+                            continue
+                        assert graph_entry is not None
+                        if fid in expected_parents and graph_entry[1] != expected_parents[fid]:
+                            parents_changed = True
+                    else:
+                        parents = tuple(p for p in meta.get("parents", []) if isinstance(p, str))
+                        if fid in expected_parents and parents != expected_parents[fid]:
+                            parents_changed = True
+
+                _raise_for_folder_metadata_errors(
+                    incoming_err_by_id,
+                    access_errors,
+                    id_to_vn,
+                    plan.manifest.service_account_email,
+                )
+
+                if parents_changed:
+                    result = _verify_drive_access_and_conflicts(
+                        rechecked_plan,
+                        auth=resolved_auth,
+                        db_path=resolved_db,
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                    )
+                    return _with_preflight_result(rechecked_plan, result), resolved_auth
+
+            live_db_sig = get_gdrive_db_signature(resolved_db)
+            if plan.preflight_db_sig is None or live_db_sig != plan.preflight_db_sig:
+                if plan.verified_incoming_files:
+                    linked_vns = sorted({vn for vn, _vis, _fid in rechecked_plan.to_add})
+                    sqlite_conflicts = _check_sqlite_linked_conflicts(
+                        linked_vns, plan.verified_incoming_files, resolved_db
+                    )
+                    if sqlite_conflicts:
+                        raise ManifestError(
+                            "Linking Conflict",
+                            "Linked Google Drive folders contain files with conflicting virtual paths. "
+                            "Nothing was imported.",
+                            error_kind="conflict",
+                            details=sqlite_conflicts,
+                        )
+
+            return (
+                _with_updated_reverify(
+                    plan,
+                    changes_token=next_token or plan.preflight_changes_token,
+                    db_sig=live_db_sig,
+                ),
+                resolved_auth,
+            )
+
+    result = _verify_drive_access_and_conflicts(
+        rechecked_plan,
+        auth=resolved_auth,
+        db_path=resolved_db,
+        cancel_event=cancel_event,
+        progress_cb=progress_cb,
+    )
+    return _with_preflight_result(rechecked_plan, result), resolved_auth
 
 
 def commit_import_plan(
@@ -1174,25 +1657,27 @@ def commit_import_plan(
             error_kind="conflict",
         )
 
-    # Guard against SQLite rows inserted between preview and commit
+    # Skip main-thread SQLite snapshot scan when DB and WAL signatures match re-verification
     if plan.verified_incoming_files:
         resolved_db = (
             Path(db_path)
             if db_path is not None
             else (get_gdrive_db_path() or Path(config.data_folder_path) / "gdrive_metadata.db")
         )
-        linked_vns = sorted({vn for vn, _vis, _fid in rechecked_plan.to_add})
-        sqlite_conflicts = _check_sqlite_linked_conflicts(
-            linked_vns, plan.verified_incoming_files, resolved_db
-        )
-        if sqlite_conflicts:
-            raise ManifestError(
-                "Linking Conflict",
-                "Linked Google Drive folders contain files with conflicting virtual paths. "
-                "Nothing was imported.",
-                error_kind="conflict",
-                details=sqlite_conflicts,
+        live_db_sig = get_gdrive_db_signature(resolved_db)
+        if plan.preflight_db_sig is None or live_db_sig != plan.preflight_db_sig:
+            linked_vns = sorted({vn for vn, _vis, _fid in rechecked_plan.to_add})
+            sqlite_conflicts = _check_sqlite_linked_conflicts(
+                linked_vns, plan.verified_incoming_files, resolved_db
             )
+            if sqlite_conflicts:
+                raise ManifestError(
+                    "Linking Conflict",
+                    "Linked Google Drive folders contain files with conflicting virtual paths. "
+                    "Nothing was imported.",
+                    error_kind="conflict",
+                    details=sqlite_conflicts,
+                )
 
     committed: list[tuple[str, PermissionLevel, str]] = []
     for vn, vis, fid in rechecked_plan.to_add:
