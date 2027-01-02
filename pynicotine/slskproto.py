@@ -452,6 +452,7 @@ class NetworkThread(Thread):
         self._file_init_msgs = {}
         self._file_download_msgs = {}
         self._file_upload_msgs = {}
+        self._stalled_file_uploads: dict[PeerConnection, int] = {}
         self._conns_downloaded = defaultdict(int)
         self._conns_uploaded = defaultdict(int)
         self._calc_upload_limit_function = self._calc_upload_limit_none
@@ -1003,6 +1004,7 @@ class NetworkThread(Thread):
 
         sock = conn.sock
         del self._conns[sock]
+        self._stalled_file_uploads.pop(conn, None)
 
         if conn is self._server_conn:
             # Disconnecting from server, clean up connections and queue
@@ -2213,10 +2215,23 @@ class NetworkThread(Thread):
                     - out_buffer_len
                 )
                 if num_bytes_to_read > 0:
-                    out_buffer += file_upload.file_handle.read(num_bytes_to_read)
-                    self._modify_connection_events(conn, EVENT_READ | EVENT_WRITE)
+                    read_nowait = getattr(file_upload.file_handle, "read_nowait", None)
+                    if read_nowait is not None:
+                        chunk = read_nowait(num_bytes_to_read)
+                        if chunk is None:
+                            if not out_buffer:
+                                self._stalled_file_uploads[conn] = num_bytes_to_read
+                        else:
+                            self._stalled_file_uploads.pop(conn, None)
+                            if chunk:
+                                out_buffer += chunk
+                                self._modify_connection_events(conn, EVENT_READ | EVENT_WRITE)
+                    else:
+                        out_buffer += file_upload.file_handle.read(num_bytes_to_read)
+                        self._modify_connection_events(conn, EVENT_READ | EVENT_WRITE)
 
         except (OSError, ValueError) as error:
+            self._stalled_file_uploads.pop(conn, None)
             events.emit_main_thread(
                 "upload-file-error",
                 username=conn.init.target_username, token=file_upload.token, error=error
@@ -2234,6 +2249,40 @@ class NetworkThread(Thread):
                 offset=file_upload.offset, bytes_sent=file_upload.num_bytes_sent
             )
         return True
+
+    def _poll_stalled_file_uploads(self) -> None:
+        """Resume stalled non-blocking file uploads once prefetched bytes arrive."""
+
+        if not self._stalled_file_uploads:
+            return
+
+        for conn, num_bytes_to_read in list(self._stalled_file_uploads.items()):
+            file_upload = self._file_upload_msgs.get(conn)
+
+            if file_upload is None or conn.sock is None:
+                self._stalled_file_uploads.pop(conn, None)
+                continue
+
+            try:
+                chunk = file_upload.file_handle.read_nowait(num_bytes_to_read)
+
+            except (OSError, ValueError) as error:
+                self._stalled_file_uploads.pop(conn, None)
+                events.emit_main_thread(
+                    "upload-file-error",
+                    username=conn.init.target_username, token=file_upload.token, error=error
+                )
+                self._close_connection(conn)
+                continue
+
+            if chunk is None:
+                continue
+
+            self._stalled_file_uploads.pop(conn, None)
+
+            if chunk:
+                conn.out_buffer += chunk
+                self._modify_connection_events(conn, EVENT_READ | EVENT_WRITE)
 
     def _process_file_input(self, conn: PeerConnection) -> None:
         """Reads file messages from the input buffer of a 'F' connection."""
@@ -3005,6 +3054,9 @@ class NetworkThread(Thread):
 
             # Process queue messages
             self._process_queue_messages()
+
+            # Poll non-blocking file uploads waiting on prefetch buffers
+            self._poll_stalled_file_uploads()
 
             # Check which connections are ready to send/receive data
             self._process_ready_sockets(current_time)
