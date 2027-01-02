@@ -57,9 +57,20 @@ def get_gdrive_db_path() -> Path | None:
     return None
 
 
+def is_gdrive_path(folder_path: str) -> bool:
+    """Returns True if folder_path uses a Google Drive virtual URI scheme."""
+    return isinstance(folder_path, str) and folder_path.startswith("gdrive:")
+
+
 def extract_gdrive_folder_id(folder_path: str) -> str:
     """Extracts the Google Drive folder ID from a gdrive:// virtual path."""
     return folder_path.replace("gdrive://", "").replace("gdrive:\\", "").replace("gdrive:", "").strip("/\\")
+
+
+def canonical_gdrive_uri(folder_path_or_id: str) -> str:
+    """Returns the canonical gdrive://<folder_id> URI for a Drive path or raw ID."""
+    folder_id = extract_gdrive_folder_id(folder_path_or_id)
+    return f"gdrive://{folder_id}" if folder_id else folder_path_or_id
 
 
 def _find_local_credential_key() -> Path | None:
@@ -92,6 +103,89 @@ def open_gdrive_db(db_path: str | Path) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+def _stat_file_signature(path: Path) -> tuple[bool, int, int]:
+    """Returns (exists, size, mtime_ns) for consistent snapshot checks."""
+    try:
+        st = path.stat()
+        return (True, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        return (False, 0, 0)
+
+
+@contextlib.contextmanager
+def open_gdrive_db_readonly(db_path: str | Path, *, max_attempts: int = 5) -> Iterator[sqlite3.Connection]:
+    """Opens an existing Google Drive SQLite database without mutating its directory.
+
+    When no active -wal data exists, opens directly with mode=ro&immutable=1 so SQLite
+    never creates -shm or -wal sidecar files. When committed -wal frames are present,
+    copies (db, -wal) into a short-lived TemporaryDirectory with before/after stat
+    verification and retries on concurrent checkpoints or writer closes.
+    """
+    import shutil
+    import tempfile
+
+    resolved = Path(db_path).resolve()
+    wal_path = Path(f"{resolved}-wal")
+
+    for attempt in range(max_attempts):
+        before_db = _stat_file_signature(resolved)
+        if not before_db[0]:
+            raise FileNotFoundError(str(resolved))
+        before_wal = _stat_file_signature(wal_path)
+
+        if not before_wal[0] or before_wal[1] == 0:
+            # Confirm no WAL appeared right before opening immutable
+            recheck_db = _stat_file_signature(resolved)
+            recheck_wal = _stat_file_signature(wal_path)
+            if recheck_db != before_db or recheck_wal != before_wal:
+                continue
+
+            uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+                yield conn
+            return
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="nicotine_gdrive_ro_"))
+        consistent = False
+        try:
+            tmp_db = tmp_dir / resolved.name
+            tmp_wal = Path(f"{tmp_db}-wal")
+            try:
+                shutil.copy2(resolved, tmp_db)
+                shutil.copy2(wal_path, tmp_wal)
+            except FileNotFoundError:
+                # Writer closed and removed -wal mid-copy; retry cleanly
+                continue
+
+            after_db = _stat_file_signature(resolved)
+            after_wal = _stat_file_signature(wal_path)
+            copied_db = _stat_file_signature(tmp_db)
+            copied_wal = _stat_file_signature(tmp_wal)
+
+            if (
+                after_db != before_db
+                or after_wal != before_wal
+                or not copied_db[0]
+                or not copied_wal[0]
+                or copied_db[1] != before_db[1]
+                or copied_wal[1] != before_wal[1]
+            ):
+                # Checkpoint or concurrent write occurred mid-copy; discard and retry
+                continue
+
+            consistent = True
+            with contextlib.closing(sqlite3.connect(str(tmp_db))) as conn:
+                yield conn
+            return
+        finally:
+            if not consistent or tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    raise sqlite3.OperationalError(
+        "Could not obtain a consistent read-only snapshot of Google Drive metadata database."
+    )
+
+
 class GoogleDriveAuth:
     """Manages Google Drive authentication and token refresh.
 
@@ -100,7 +194,11 @@ class GoogleDriveAuth:
     environment override for short-lived testing without refresh.
     """
 
-    __slots__ = ("key_path", "credentials", "access_token", "token_expiry", "_lock", "_missing_google_auth")
+    __slots__ = (
+        "key_path", "credentials", "access_token", "token_expiry",
+        "_lock", "_missing_google_auth", "_key_mtime_ns", "_using_env_token",
+        "_configured_key_path", "_missing_explicit_key",
+    )
 
     def __init__(self, key_path: str | Path | None = None, token: str | None = None) -> None:
         self.access_token: str | None = token
@@ -108,6 +206,10 @@ class GoogleDriveAuth:
         self.credentials: Any = None
         self._lock = threading.Lock()
         self._missing_google_auth = False
+        self._key_mtime_ns: int | None = None
+        self._using_env_token = False
+        self._configured_key_path: Path | None = None
+        self._missing_explicit_key = False
 
         # Check environment variable for token if none provided
         if not self.access_token:
@@ -115,41 +217,59 @@ class GoogleDriveAuth:
             if env_token:
                 self.access_token = env_token.strip()
                 self.token_expiry = time.time() + 86400 * 365
+                self._using_env_token = True
 
-        # Check key path candidates
-        if key_path is None and not self.access_token:
+        explicit_key: Path | None = None
+        if key_path is not None and str(key_path).strip():
+            explicit_key = Path(key_path).resolve()
+            self._configured_key_path = explicit_key
+        elif not self.access_token:
             # 1. Explicitly configured path in transfers configuration
             try:
                 from pynicotine.config import config
-                cfg_path = config.sections.get("transfers", {}).get("gdrive_key_path")
-                if cfg_path and Path(cfg_path).exists():
-                    key_path = Path(cfg_path)
+                cfg_path = (config.sections.get("transfers", {}).get("gdrive_key_path") or "").strip()
+                if cfg_path:
+                    explicit_key = Path(cfg_path).resolve()
+                    self._configured_key_path = explicit_key
             except Exception:
                 pass
 
-        if key_path is None and not self.access_token:
+        resolved_key: Path | None = None
+        if explicit_key is not None:
+            # Explicit key path never falls back to ambient credentials when missing
+            resolved_key = explicit_key
+            if not explicit_key.is_file():
+                self._missing_explicit_key = True
+        elif not self.access_token:
             # 2. Standard Google Cloud environment variable
             env_cred = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-            if env_cred and Path(env_cred).exists():
-                key_path = Path(env_cred)
+            if env_cred and Path(env_cred).is_file():
+                resolved_key = Path(env_cred).resolve()
 
-        if key_path is None and not self.access_token:
-            # 3. Nicotine data directory credentials
+            if resolved_key is None:
+                # 3. Nicotine data directory credentials
+                try:
+                    from pynicotine.config import config
+                    data_key = Path(config.data_folder_path) / "service_account.json"
+                    if data_key.is_file():
+                        resolved_key = data_key.resolve()
+                except Exception:
+                    pass
+
+            if resolved_key is None:
+                # 4. Local repository credentials
+                local_key = _find_local_credential_key()
+                if local_key is not None:
+                    resolved_key = local_key.resolve()
+
+        self.key_path = resolved_key
+
+        if self.key_path and self.key_path.is_file():
             try:
-                from pynicotine.config import config
-                data_key = Path(config.data_folder_path) / "service_account.json"
-                if data_key.exists():
-                    key_path = data_key
-            except Exception:
-                pass
+                self._key_mtime_ns = self.key_path.stat().st_mtime_ns
+            except OSError:
+                self._key_mtime_ns = None
 
-        if key_path is None and not self.access_token:
-            # 4. Local repository credentials
-            key_path = _find_local_credential_key()
-
-        self.key_path = Path(key_path).resolve() if key_path else None
-
-        if self.key_path and self.key_path.exists():
             if ServiceAccountCredentials is None:
                 self._missing_google_auth = True
             else:
@@ -202,16 +322,24 @@ class GoogleDriveAuth:
             data = json.loads(resp.read().decode("utf-8"))
             return [{"id": f["id"], "name": f["name"]} for f in data.get("files", [])]
 
+    def get_folder_metadata(self, folder_id: str) -> dict[str, Any]:
+        """Retrieves Drive metadata for folder_id, raising on API or network failure."""
+        token = self.get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        encoded_id = urllib.parse.quote(folder_id, safe="")
+        url = (
+            f"https://www.googleapis.com/drive/v3/files/{encoded_id}"
+            "?supportsAllDrives=true&fields=id,name,mimeType,trashed,parents"
+        )
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def get_folder_info(self, folder_id: str) -> dict[str, str] | None:
         """Retrieves folder details for a given folder identifier."""
         try:
-            token = self.get_access_token()
-            headers = {"Authorization": f"Bearer {token}"}
-            url = f"https://www.googleapis.com/drive/v3/files/{folder_id}?fields=id,name,mimeType"
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return {"id": data["id"], "name": data["name"]}
+            data = self.get_folder_metadata(folder_id)
+            return {"id": data["id"], "name": data["name"]}
         except Exception:
             return None
 
@@ -220,15 +348,81 @@ _default_auth: GoogleDriveAuth | None = None
 _default_auth_lock = threading.Lock()
 
 
+def _resolve_configured_key_path() -> Path | None:
+    """Returns the resolved configured gdrive_key_path if set."""
+    try:
+        from pynicotine.config import config
+        cfg_path = (config.sections.get("transfers", {}).get("gdrive_key_path") or "").strip()
+        if cfg_path:
+            return Path(cfg_path).resolve()
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_ambient_key_path() -> Path | None:
+    """Returns the ambient fallback service account key path, if any exists."""
+    env_cred = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if env_cred and Path(env_cred).is_file():
+        return Path(env_cred).resolve()
+
+    try:
+        from pynicotine.config import config
+        data_key = Path(config.data_folder_path) / "service_account.json"
+        if data_key.is_file():
+            return data_key.resolve()
+    except Exception:
+        pass
+
+    local_key = _find_local_credential_key()
+    return local_key.resolve() if local_key is not None else None
+
+
 def get_default_auth(key_path: str | Path | None = None) -> GoogleDriveAuth:
-    """Returns a shared GoogleDriveAuth instance, reusing cached tokens."""
+    """Returns a shared GoogleDriveAuth instance, refreshing whenever key state changes."""
     global _default_auth
-    valid_key = Path(key_path).resolve() if (key_path is not None and Path(key_path).exists()) else None
+    env_token = (os.environ.get("GDRIVE_TOKEN") or "").strip()
+
+    requested_key: Path | None = None
+    if key_path is not None and str(key_path).strip():
+        requested_key = Path(key_path).resolve()
+    elif not env_token:
+        requested_key = _resolve_configured_key_path()
+
     with _default_auth_lock:
-        if _default_auth is None:
-            _default_auth = GoogleDriveAuth(valid_key)
-        elif valid_key is not None and _default_auth.key_path != valid_key:
-            _default_auth = GoogleDriveAuth(valid_key)
+        rebuild = _default_auth is None
+
+        if not rebuild and _default_auth is not None:
+            if bool(env_token) != _default_auth._using_env_token:
+                rebuild = True
+            elif env_token and _default_auth.access_token != env_token:
+                rebuild = True
+            elif not env_token:
+                if _default_auth._configured_key_path != requested_key:
+                    rebuild = True
+                elif requested_key is not None:
+                    exists_now = requested_key.is_file()
+                    if exists_now == _default_auth._missing_explicit_key:
+                        rebuild = True
+                    elif exists_now:
+                        try:
+                            if requested_key.stat().st_mtime_ns != _default_auth._key_mtime_ns:
+                                rebuild = True
+                        except OSError:
+                            rebuild = True
+                else:
+                    ambient_key = _resolve_ambient_key_path()
+                    if _default_auth.key_path != ambient_key:
+                        rebuild = True
+                    elif ambient_key is not None:
+                        try:
+                            if ambient_key.stat().st_mtime_ns != _default_auth._key_mtime_ns:
+                                rebuild = True
+                        except OSError:
+                            rebuild = True
+
+        if rebuild:
+            _default_auth = GoogleDriveAuth(requested_key if not env_token else None)
         return _default_auth
 
 
@@ -464,13 +658,16 @@ class GoogleDriveIndexer:
         db_path: str | Path,
         auth: GoogleDriveAuth | None = None,
         cache_folders: bool = False,
+        *,
+        init_db: bool = True,
     ) -> None:
         self.db_path = Path(db_path)
         self.auth = auth or get_default_auth()
         self._cache_folders = cache_folders
-        self._folders_cache: dict[str, tuple[str, str | None]] | None = None
+        self._folders_cache: dict[str, tuple[str, tuple[str, ...]]] | None = None
         self._session = requests.Session() if requests is not None else None
-        self._init_db()
+        if init_db:
+            self._init_db()
 
     def _fetch_json(self, url: str, headers: dict[str, str], max_retries: int = 3) -> dict[str, Any]:
         """Fetches JSON from Drive API with keep-alive and bounded retries for transient errors."""
@@ -554,6 +751,49 @@ class GoogleDriveIndexer:
                 conn.execute("DROP INDEX IF EXISTS idx_virtual_path")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_virtual_path ON files(virtual_path COLLATE NOCASE)")
 
+    def fetch_folder_graph(
+        self,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, tuple[str, tuple[str, ...]]]:
+        """Fetches all accessible non-trashed Drive folders as id -> (name, parents)."""
+        if self._cache_folders and self._folders_cache is not None:
+            return self._folders_cache
+
+        if headers is None:
+            token = self.auth.get_access_token()
+            headers = {"Authorization": f"Bearer {token}"}
+
+        folder_params = {
+            "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder'",
+            "pageSize": "1000",
+            "fields": "nextPageToken,files(id,name,parents)",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+        }
+        folders: dict[str, tuple[str, tuple[str, ...]]] = {}
+        page_token = None
+
+        while True:
+            if page_token:
+                folder_params["pageToken"] = page_token
+            url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(folder_params)}"
+            data = self._fetch_json(url, headers)
+
+            for f in data.get("files", []):
+                fid = f["id"]
+                name = f.get("name", "Untitled")
+                parents = tuple(p for p in f.get("parents", []) if isinstance(p, str))
+                folders[fid] = (name, parents)
+
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+
+        if self._cache_folders:
+            self._folders_cache = folders
+
+        return folders
+
     def _discover_folder_paths(
         self,
         root_folder_id: str,
@@ -561,50 +801,24 @@ class GoogleDriveIndexer:
         headers: dict[str, str]
     ) -> dict[str, str]:
         """Discovers folder hierarchy descending from root_folder_id."""
-        if self._cache_folders and self._folders_cache is not None:
-            folders = self._folders_cache
-        else:
-            folder_params = {
-                "q": "trashed = false and mimeType = 'application/vnd.google-apps.folder'",
-                "pageSize": "1000",
-                "fields": "nextPageToken,files(id,name,parents)",
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
-            }
-            folders = {}
-            page_token = None
-
-            while True:
-                if page_token:
-                    folder_params["pageToken"] = page_token
-                url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(folder_params)}"
-                data = self._fetch_json(url, headers)
-
-                for f in data.get("files", []):
-                    fid = f["id"]
-                    name = f.get("name", "Untitled")
-                    parents = f.get("parents", [])
-                    pid = parents[0] if parents else None
-                    folders[fid] = (name, pid)
-
-                page_token = data.get("nextPageToken")
-                if not page_token:
-                    break
-
-            if self._cache_folders:
-                self._folders_cache = folders
-
+        folders = self.fetch_folder_graph(headers)
         folder_paths: dict[str, str] = {root_folder_id: virtual_root_name}
+        visiting: set[str] = set()
 
         def resolve_path(fid: str) -> str | None:
             if fid in folder_paths:
                 return folder_paths[fid]
-            if fid not in folders:
+            if fid not in folders or fid in visiting:
                 return None
-            fname, fpid = folders[fid]
+            fname, fparents = folders[fid]
+            fpid = fparents[0] if fparents else None
             if not fpid:
                 return None
-            parent_resolved = resolve_path(fpid)
+            visiting.add(fid)
+            try:
+                parent_resolved = resolve_path(fpid)
+            finally:
+                visiting.discard(fid)
             if parent_resolved:
                 path = f"{parent_resolved}\\{fname}"
                 folder_paths[fid] = path
@@ -658,56 +872,97 @@ class GoogleDriveIndexer:
             root_folder_id
         )
 
-    def detect_conflicts(self, root_folder_id: str, target_virtual_name: str) -> list[str]:
-        """Checks for conflicting virtual paths between root_folder_id and existing indexed files."""
-        token = self.auth.get_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
+    def list_folder_virtual_files(
+        self,
+        root_folder_id: str,
+        target_virtual_name: str,
+        headers: dict[str, str] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Lists live (virtual_path, file_id) pairs under root_folder_id, failing closed on errors."""
+        if headers is None:
+            token = self.auth.get_access_token()
+            headers = {"Authorization": f"Bearer {token}"}
 
         folder_paths = self._discover_folder_paths(root_folder_id, target_virtual_name, headers)
 
-        file_params = {
-            "q": "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
-            "pageSize": "1000",
-            "fields": "nextPageToken,files(id,name,parents)",
-            "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true",
-        }
-        page_token = None
-        conflicts: list[str] = []
+        if len(folder_paths) <= 150:
+            folder_ids = list(folder_paths.keys())
+            queries = [
+                f"({' or '.join(f'{chr(39)}{fid}{chr(39)} in parents' for fid in folder_ids[i:i + 25])}) "
+                "and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+                for i in range(0, len(folder_ids), 25)
+            ]
+        else:
+            queries = ["trashed = false and mimeType != 'application/vnd.google-apps.folder'"]
 
-        with open_gdrive_db(self.db_path) as conn:
+        results: list[tuple[str, str]] = []
+        for query in queries:
+            file_params = {
+                "q": query,
+                "pageSize": "1000",
+                "fields": "nextPageToken,files(id,name,parents)",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            page_token = None
+
             while True:
                 if page_token:
                     file_params["pageToken"] = page_token
                 url = f"https://www.googleapis.com/drive/v3/files?{urllib.parse.urlencode(file_params)}"
-                try:
-                    data = self._fetch_json(url, headers)
-                except Exception:
-                    break
+                data = self._fetch_json(url, headers)
 
-                candidate_paths = []
                 for item in data.get("files", []):
                     parents = item.get("parents", [])
                     pid = parents[0] if parents else None
                     if pid and pid in folder_paths:
                         item_name = item.get("name", "Untitled")
-                        parent_path = folder_paths[pid]
-                        vpath = f"{parent_path}\\{item_name}"
-                        candidate_paths.append((vpath, item["id"]))
-
-                if candidate_paths:
-                    for vpath, item_id in candidate_paths:
-                        row = conn.execute(
-                            "SELECT virtual_path FROM files WHERE virtual_path = ? COLLATE NOCASE AND file_id != ? LIMIT 1",
-                            (vpath, item_id)
-                        ).fetchone()
-                        if row:
-                            conflicts.append(row[0])
-                            if len(conflicts) >= 10:
-                                return conflicts
+                        results.append((f"{folder_paths[pid]}\\{item_name}", item["id"]))
 
                 page_token = data.get("nextPageToken")
                 if not page_token:
+                    break
+
+        return results
+
+    def detect_conflicts(self, root_folder_id: str, target_virtual_name: str, limit: int = 10) -> list[str]:
+        """Checks for conflicting virtual paths between root_folder_id and existing indexed files.
+
+        Raises on Google Drive API or network errors so callers fail closed.
+        Uses Python Unicode casefold comparison and avoids creating the SQLite file if absent.
+        """
+        candidate_paths = self.list_folder_virtual_files(root_folder_id, target_virtual_name)
+        if not candidate_paths or not self.db_path.is_file():
+            return []
+
+        prefix = f"{target_virtual_name}\\"
+        prefix_cf = prefix.casefold()
+        target_cf = target_virtual_name.casefold()
+        existing_by_cf: dict[str, list[tuple[str, str]]] = {}
+
+        with open_gdrive_db_readonly(self.db_path) as conn:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files'"
+            ).fetchone()
+            if table_exists is None:
+                return []
+
+            for row_vpath, row_fid in conn.execute("SELECT virtual_path, file_id FROM files"):
+                vpath_cf = row_vpath.casefold()
+                if vpath_cf == target_cf or vpath_cf.startswith(prefix_cf):
+                    existing_by_cf.setdefault(vpath_cf, []).append((row_vpath, row_fid))
+
+        conflicts: list[str] = []
+        seen: set[str] = set()
+        for vpath, item_id in candidate_paths:
+            key = vpath.casefold()
+            for row_vpath, row_fid in existing_by_cf.get(key, ()):
+                if row_fid != item_id:
+                    if key not in seen:
+                        seen.add(key)
+                        conflicts.append(row_vpath)
+                        if len(conflicts) >= limit:
+                            return conflicts
                     break
 
         return conflicts

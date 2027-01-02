@@ -628,13 +628,24 @@ class Scanner:
                     )
                 )
 
+        escaped_share_name = (
+            virtual_share_name.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        )
+        virtual_prefix = f"{virtual_share_name}\\"
+
         with open_gdrive_db(db_path) as conn:
             rows = conn.execute("""
                 SELECT file_id, virtual_path, name, size, bitrate, vbr, samplerate, bitdepth, duration, mtime
                 FROM files
-                WHERE virtual_path = ? OR virtual_path LIKE ? || '\\%'
+                WHERE virtual_path = ?
+                   OR (virtual_path LIKE ? ESCAPE '!' AND substr(virtual_path, 1, ?) = ?)
                 ORDER BY virtual_path
-            """, (virtual_share_name, virtual_share_name)).fetchall()
+            """, (
+                virtual_share_name,
+                f"{escaped_share_name}\\%",
+                len(virtual_prefix),
+                virtual_prefix,
+            )).fetchall()
 
         folders = defaultdict(list)
         for row in rows:
@@ -1028,7 +1039,11 @@ class Shares:
             virtual = virtual.replace("/", "_").replace("\\", "_")
 
             if shared_folder:
-                shared_folder = os.path.normpath(shared_folder)
+                if shared_folder.startswith("gdrive:"):
+                    from pynicotine.gdrive import canonical_gdrive_uri
+                    shared_folder = canonical_gdrive_uri(shared_folder)
+                else:
+                    shared_folder = os.path.normpath(shared_folder)
 
             return virtual, shared_folder
 
@@ -1036,6 +1051,8 @@ class Shares:
                                                   for x in config.sections["transfers"]["shared"]]
         config.sections["transfers"]["buddyshared"] = [_convert_share(x)
                                                        for x in config.sections["transfers"]["buddyshared"]]
+        config.sections["transfers"]["trustedshared"] = [_convert_share(x)
+                                                         for x in config.sections["transfers"]["trustedshared"]]
 
         # Remove old share databases (pre-3.3.0)
         for destination in (
@@ -1212,7 +1229,11 @@ class Shares:
         }
         shares = permission_level_shares.get(permission_level)
 
-        normalized_folder_path = folder_path if is_gdrive else os.path.normpath(folder_path)
+        if is_gdrive:
+            from pynicotine.gdrive import canonical_gdrive_uri
+            normalized_folder_path = canonical_gdrive_uri(folder_path)
+        else:
+            normalized_folder_path = os.path.normpath(folder_path)
         shares.append((virtual_name, normalized_folder_path))
         return virtual_name
 
@@ -1222,13 +1243,24 @@ class Shares:
             share_groups = self.get_shared_folders()
 
         normalized_folder_path = os.path.normpath(virtual_name_or_folder_path)
+        target_gdrive_id = ""
+        if virtual_name_or_folder_path.startswith("gdrive:"):
+            from pynicotine.gdrive import extract_gdrive_folder_id
+            target_gdrive_id = extract_gdrive_folder_id(virtual_name_or_folder_path)
 
         for shares in share_groups:
             for virtual_name, folder_path in shares:
+                is_gdrive_entry = folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://")
+                gdrive_id_match = False
+                if target_gdrive_id and is_gdrive_entry:
+                    from pynicotine.gdrive import extract_gdrive_folder_id
+                    gdrive_id_match = extract_gdrive_folder_id(folder_path) == target_gdrive_id
+
                 if (virtual_name_or_folder_path in (virtual_name, folder_path)
-                        or folder_path == normalized_folder_path):
+                        or folder_path == normalized_folder_path
+                        or gdrive_id_match):
                     shares.remove((virtual_name, folder_path))
-                    if folder_path.startswith("gdrive:") or folder_path.startswith("gdrive://"):
+                    if is_gdrive_entry:
                         try:
                             from pynicotine.gdrive import (
                                 GoogleDriveIndexer, extract_gdrive_folder_id, get_gdrive_db_path
